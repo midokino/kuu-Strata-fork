@@ -345,6 +345,7 @@ struct Req {
     int top_k = 64;
     unsigned long long seed = 0;
     int spec = -1;          // spec=0|1: this request drafts or not (-1: as the engine was started)
+    int opener = 0;         // (local) opener=N: the prompt's last token and the first N tokens without the skips / DEFER
     float conf = -1.0f;     // dspark_conf=F: the drafts' confidence floor for this request (-1: the engine's)
     long long pin = 0;      // pin=N: the first N prompt tokens are a start other requests share (a system prompt and its
                             // tools): the state at N is kept as a checkpoint, so another agent behind the same start
@@ -489,6 +490,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "min_p") r.min_p = std::strtof(v.c_str(), nullptr);
         else if (k == "seed") r.seed = std::strtoull(v.c_str(), nullptr, 10);
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+        else if (k == "opener") r.opener = std::max(0, std::atoi(v.c_str()));   // (local)
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "pin") r.pin = std::atoll(v.c_str());
         else if (k == "shared") r.shared = std::atoll(v.c_str());
@@ -1375,6 +1377,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             continue;
         }
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
+        m.set_noskip(r.opener > 0 ? 1 : 0);   // (local) opener=N: from the prompt on
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
         const double t0 = P.t0;
@@ -1433,6 +1436,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 break;
             }
             std::printf("T %d\n", tok);
+            if (r.opener > 0 && produced + 1 >= r.opener) m.set_noskip(0);   // (local) the skips back from token N on
             ++produced;
             if (produced % 8 == 0) stat_line();
             std::fflush(stdout);

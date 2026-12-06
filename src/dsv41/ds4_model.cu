@@ -1440,6 +1440,7 @@ struct Model::Impl {
     bool defer_ok(const Layer& l) const {
         const int on = defer_mode();
         if (on >= 2 && resps_late == nullptr) return false;
+        if (noskip_on.load(std::memory_order_relaxed) != 0) return false;   // (local) opener: no deferring either
         if (l.nm != 1) return false;
         static const int mx = std::getenv("STRATA_DS4_DEFER_MAX") != nullptr ? std::atoi(std::getenv("STRATA_DS4_DEFER_MAX")) : 1 << 20;
         static const bool renorm = std::getenv("STRATA_DS4_SKIP_RENORM") != nullptr && std::atoi(std::getenv("STRATA_DS4_SKIP_RENORM")) != 0;
@@ -1474,6 +1475,7 @@ struct Model::Impl {
     }
     unsigned seq_issued = 0;
     std::atomic<int> layer_of[kRing];
+    std::atomic<int> noskip_on{0};     // (local) opener=N: the skips and DEFER off (set by the serve loop)
     std::atomic<int> spec_of[kRing];   // (local) 1: the request is a draft's verification window (spec_win)
     // (local) STRATA_DS4_WIN_CUT: the verify window's rows still computed (the lane lowers it; verify() sets it to T and
     // keeps its acceptance inside it), the chance each row is reached (the drafts' confidences multiplied) and the
@@ -1581,6 +1583,65 @@ struct Model::Impl {
         const char* v = std::getenv("STRATA_DS4_RAM_SKIP_W");
         return v != nullptr ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
     }();
+    // (local) STRATA_DS4_SKIP_LAYER_MUL="a-b:m,...": the skip thresholds times m on layers a..b (others 1)
+    const std::vector<float> skip_lmul = [] {
+        std::vector<float> v(256, 1.0f);
+        const char* e = std::getenv("STRATA_DS4_SKIP_LAYER_MUL");
+        if (e == nullptr) return v;
+        std::string str(e), out;
+        size_t p = 0;
+        while (p < str.size()) {
+            size_t q = str.find(',', p);
+            if (q == std::string::npos) q = str.size();
+            const std::string it = str.substr(p, q - p);
+            int a = 0, b = 0;
+            float m = 1.0f;
+            if (std::sscanf(it.c_str(), "%d-%d:%f", &a, &b, &m) == 3 && a >= 0 && b >= a) {
+                for (int i = a; i <= b && i < 256; ++i) v[(size_t) i] = std::max(0.0f, m);
+                out += it + " ";
+            } else std::fprintf(stderr, "ds4: (local) STRATA_DS4_SKIP_LAYER_MUL: '%s' not a-b:m, ignored\n", it.c_str());
+            p = q + 1;
+        }
+        std::fprintf(stderr, "ds4: (local) skip thresholds by layer: %s\n", out.c_str());
+        return v;
+    }();
+    // (local) STRATA_DS4_SKIP_LAYER_MUL_RAM / _DISK="a-b:m,...": each kind's threshold times m on layers a..b, on top of
+    // SKIP_LAYER_MUL (patch_layer_mul_split.py)
+    static std::vector<float> skip_lmul_kind(const char* name) {
+        std::vector<float> v(256, 1.0f);
+        const char* e = std::getenv(name);
+        if (e == nullptr) return v;
+        std::string str(e), out;
+        size_t p = 0;
+        while (p < str.size()) {
+            size_t q = str.find(',', p);
+            if (q == std::string::npos) q = str.size();
+            const std::string it = str.substr(p, q - p);
+            int a = 0, b = 0;
+            float m = 1.0f;
+            if (std::sscanf(it.c_str(), "%d-%d:%f", &a, &b, &m) == 3 && a >= 0 && b >= a) {
+                for (int i = a; i <= b && i < 256; ++i) v[(size_t) i] = std::max(0.0f, m);
+                out += it + " ";
+            } else std::fprintf(stderr, "ds4: (local) %s: '%s' not a-b:m, ignored\n", name, it.c_str());
+            p = q + 1;
+        }
+        std::fprintf(stderr, "ds4: (local) %s: %s\n", name, out.c_str());
+        return v;
+    }
+    const std::vector<float> skip_lmul_ram = skip_lmul_kind("STRATA_DS4_SKIP_LAYER_MUL_RAM");
+    const std::vector<float> skip_lmul_dsk = skip_lmul_kind("STRATA_DS4_SKIP_LAYER_MUL_DISK");
+    const std::vector<float> skip_lmul_def = skip_lmul_kind("STRATA_DS4_SKIP_LAYER_MUL_DEFER");   // (DEFER_W only)
+    // (local) STRATA_DS4_SKIP_TRACE=<file>: W / S lines (patch_skip_trace.py)
+    std::FILE* sk_tr = std::getenv("STRATA_DS4_SKIP_TRACE") ? std::fopen(std::getenv("STRATA_DS4_SKIP_TRACE"), "wb") : nullptr;
+    std::mutex sk_mu;
+    void sk_win(int64_t p0_, const int* tk_, int T_) {
+        if (!sk_tr) return;
+        std::lock_guard<std::mutex> lk(sk_mu);
+        std::fprintf(sk_tr, "W %lld %d", (long long) p0_, T_);
+        for (int t = 0; t < T_; ++t) std::fprintf(sk_tr, " %d", tk_[t]);
+        std::fprintf(sk_tr, "\n");
+        std::fflush(sk_tr);   // (the engine is killed, not closed, at the end of a bench)
+    }
     const int disk_skip_from = [] {
         const char* v = std::getenv("STRATA_DS4_DISK_SKIP_FROM");
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
@@ -8736,6 +8797,23 @@ struct Model::Impl {
     // computed first, the others each as its read lands (the same bits: every entry's rows are independent)
     void cpu_experts(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
                      const int* ord = nullptr) {
+        // (local) STRATA_DS4_PROF_MTP=1: the lane's time, main layers against the drafter's (patch_prof_mtp.py)
+        static const bool pm_on = std::getenv("STRATA_DS4_PROF_MTP") != nullptr;
+        struct PmAcc { std::atomic<long long> calls{0}, ents{0}, us{0}; };
+        static PmAcc pm[2];
+        static std::atomic<long long> pm_n{0};
+        struct PmScope {
+            bool on; int k; long long ne; std::chrono::steady_clock::time_point t0;
+            ~PmScope() {
+                if (!on) return;
+                const long long us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+                pm[k].calls += 1; pm[k].ents += ne; pm[k].us += us;
+                if (++pm_n % 4000 == 0)
+                    std::fprintf(stderr, "ds4 prof-mtp: main calls %lld ents %lld ms %.1f | mtp calls %lld ents %lld ms %.1f\n",
+                                 pm[0].calls.load(), pm[0].ents.load(), pm[0].us.load() / 1000.0,
+                                 pm[1].calls.load(), pm[1].ents.load(), pm[1].us.load() / 1000.0);
+            }
+        } pm_scope{pm_on, l.mtp ? 1 : 0, (long long) ents.size(), pm_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
         if (ldx == 0) ldx = (size_t) g.dim;
         if (l.lay.fmt == gg::kFmtMXFP4) {
             StoreHold hold(this, l, ents);
@@ -9835,6 +9913,19 @@ struct Model::Impl {
                 int tok_of[kWin * kPicks];
                 int nslots = 0;
                 std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i), CPU-lane only
+                // (local) STRATA_DS4_SKIP_SHARED (patch_skip_shared.py): the skipped picks, the rescued ones by code and by slot
+                static const bool sh_on = std::getenv("STRATA_DS4_SKIP_SHARED") != nullptr &&
+                                          std::atoi(std::getenv("STRATA_DS4_SKIP_SHARED")) != 0;
+                int sh_n = 0;
+                int sh_code[kWin * kPicks];
+                uint8_t sh_res[kWin * kPicks];
+                uint8_t sh_sl[kWin * kPicks];
+                float sh_ws[kWin], sh_wl[kWin];
+                if (sh_on) {
+                    std::memset(sh_res, 0, sizeof sh_res);
+                    std::memset(sh_sl, 0, sizeof sh_sl);
+                    for (int t = 0; t < kWin; ++t) sh_ws[t] = sh_wl[t] = 0.0f;
+                }
                 if (trace_f != nullptr && !l.mtp) {   // DS4_TRACE=file: one record a route request: u8 layer, u8 T, T x k int16 expert ids
                     // DS4_TRACE_AHEAD=1: T has bit 7 set and the guesses follow: u8 na1, u8 na2, T x (na1 + na2) int16 (the
                     // next layer's likely picks by rank, then the one after's), as the lookahead made them for THIS layer's
@@ -9862,12 +9953,13 @@ struct Model::Impl {
                         }
                     }
                 }
-                const bool dsk_rule = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                const bool nsk_ = noskip_on.load(std::memory_order_relaxed) != 0;   // (local) opener
+                const bool dsk_rule = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl && !nsk_;
                 // (DISK_SKIP_AUTO: skipping now; its counts only then - the routed experts computed either way, of them
                 //  on the CPU lane and not in RAM, of them on the CPU lane)
                 const bool aon = dsk_rule && disk_skip_auto && sk_auto.on.load(std::memory_order_relaxed);
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
-                const bool rsk = ram_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                const bool rsk = ram_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl && !nsk_;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
                 // (local) STRATA_DS4_SKIP_RENORM=1: a token's routed sum is scaled by wsum / (wsum - the left-out
                 // weight), so the kept experts carry the route's whole weight, as the model's own top-k normalisation
@@ -9901,10 +9993,14 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) {
                     if (t >= wc_lv) continue;   // (WIN_CUT: a row cut at an earlier layer)
                     const bool drow = draft_win && t > 0;
-                    const float ram_w_t = drow ? std::max(ram_skip_w, d_ram_w) : ram_skip_w;
-                    const float dsk_w_t = drow ? std::max(disk_skip_w, d_dsk_w) : disk_skip_w;
+                    const size_t li_ = (size_t) std::min(255, std::max(0, li));
+                    const float lm_ = skip_lmul[li_];   // (local) SKIP_LAYER_MUL, and its _RAM / _DISK parts
+                    const float ram_w_t = lm_ * skip_lmul_ram[li_] * (drow ? std::max(ram_skip_w, d_ram_w) : ram_skip_w);
+                    const float dsk_w_t = lm_ * skip_lmul_dsk[li_] * (drow ? std::max(disk_skip_w, d_dsk_w) : disk_skip_w);
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     float wlost = 0.0f;  // (SKIP_RENORM: the weight left out)
+                    int sk_n = 0;        // (local) SKIP_TRACE: left out here, and the heaviest of them
+                    float sk_mx = 0.0f;
                     if (dsk || rsk)
                         for (int i = 0; i < l.k_exp; ++i)
                             if (r.ids[t][i] >= 0 && r.ids[t][i] < l.n_exp) wsum += r.w[t][i];
@@ -9975,6 +10071,9 @@ struct Model::Impl {
                             if (!keep_anyway[i] && ((light && !in_ram(l, e)) || (rsk && under(i, e, ram_w_t)))) {
                                 ++st.skipped;
                                 wlost += r.w[t][i];
+                                if (sh_on && sh_n < kWin * kPicks) sh_code[sh_n++] = t * kPicks + i;   // (SKIP_SHARED)
+                                ++sk_n;
+                                sk_mx = std::max(sk_mx, r.w[t][i]);
                                 continue;
                             }
                             if (aon && !light) {   // (cold: not in RAM now, or not when the lookahead asked for it)
@@ -9990,6 +10089,34 @@ struct Model::Impl {
                         }
                     }
                     if (skip_renorm && wlost > 0.0f && wsum - wlost > 1e-20f) rp.scale[t] = wsum / (wsum - wlost);
+                    if (sh_on) { sh_ws[t] = wsum; sh_wl[t] = wlost; }   // (SKIP_SHARED)
+                    if (sk_tr && !l.mtp && li < g.nl) {   // (local) SKIP_TRACE
+                        std::lock_guard<std::mutex> lk(sk_mu);
+                        std::fprintf(sk_tr, "S %d %d %d %.4f %.4f\n", li, t, sk_n, wsum > 0.0f ? wlost / wsum : 0.0f, wsum > 0.0f ? sk_mx / wsum : 0.0f);
+                    }
+                }
+                if (sh_on && sh_n > 0 && T > 1 && !picks.empty()) {   // (local) SKIP_SHARED: take back the skips of computed experts
+                    static std::atomic<long long> sh_resc{0}, sh_all{0}, sh_layers{0};
+                    static const long long sh_log = (long long) env_f("STRATA_DS4_SKIP_SHARED_LOG", 0.0f);
+                    const size_t np = picks.size();   // (only the experts kept for a row of their own)
+                    int got = 0;
+                    for (int k = 0; k < sh_n; ++k) {
+                        const int code = sh_code[k], t = code / kPicks, i = code % kPicks, e = r.ids[t][i];
+                        bool on_lane = false;
+                        for (size_t a = 0; a < np && !on_lane; ++a) on_lane = picks[a].first == e;
+                        if (!on_lane) continue;
+                        picks.push_back({e, code});
+                        sh_res[code] = 1;
+                        --st.skipped;
+                        sh_wl[t] -= r.w[t][i];
+                        if (skip_renorm) rp.scale[t] = sh_wl[t] > 1e-20f && sh_ws[t] - sh_wl[t] > 1e-20f ? sh_ws[t] / (sh_ws[t] - sh_wl[t]) : 1.0f;
+                        ++got;
+                    }
+                    sh_resc += got;
+                    sh_all += sh_n;
+                    if (sh_log > 0 && ++sh_layers % sh_log == 0)
+                        std::fprintf(stderr, "ds4 skip-shared: %lld of %lld window skips taken back (%lld window layers)\n",
+                                     sh_resc.load(), sh_all.load(), sh_layers.load());
                 }
                 // (local) STRATA_DS4_EST=1: a count for the "skip more on the draft rows" estimate - of the window's distinct
                 // CPU-lane experts kept (after the skips) and not in RAM, those that no row 0 takes and whose every taker's
@@ -10135,6 +10262,7 @@ struct Model::Impl {
                         en.tok[en.n++] = t;
                         tok_of[nslots] = t;
                         wv[nslots] = r.w[t][i];
+                        if (sh_on) sh_sl[nslots] = sh_res[picks[a].second];   // (SKIP_SHARED)
                         ++nslots;
                         ++a;
                     }
@@ -10164,7 +10292,8 @@ struct Model::Impl {
                     for (int t = 0; t < kWin; ++t) late_ans->cpu[t] = 0;
                 }
                 if (split2 && !lane_skip && !ents.empty()) {
-                    static const float dw = env_f("STRATA_DS4_DEFER_W", 0.2f);
+                    static const float dw0 = env_f("STRATA_DS4_DEFER_W", 0.2f);
+                    const float dw = dw0 * skip_lmul_def[(size_t) std::min(255, std::max(0, li))];   // (SKIP_LAYER_MUL_DEFER)
                     float wsum[kWin];
                     for (int t = 0; t < T; ++t) {
                         wsum[t] = 0.0f;
@@ -10183,6 +10312,7 @@ struct Model::Impl {
                         else
                             for (int q = 0; q < en.n; ++q) {
                                 const int sl = en.slot0 + q;
+                                if (sh_on && sh_sl[sl]) continue;   // (SKIP_SHARED: a rescued row rides on the others' side)
                                 light = light && wv[sl] < dw * wsum[tok_of[sl]];
                                 mx = std::max(mx, wsum[tok_of[sl]] > 0.0f ? wv[sl] / wsum[tok_of[sl]] : 1.0f);
                             }
@@ -12041,6 +12171,7 @@ struct Model::Impl {
         int tk[kWin];
         tk[0] = y;
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
+        sk_win(p0, tk, T);   // (local) SKIP_TRACE
         {   // (WIN_CUT: every row live, and the chance each is reached)
             float c = 1.0f;
             wc_cum[0] = 1.0f;
@@ -14611,6 +14742,7 @@ struct Model::Impl {
             }
         const int64_t p0 = pos;
         slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
+        if (T <= kWin) sk_win(p0, tk, T);   // (local) SKIP_TRACE
         for (int t = 0; t < T; ++t) {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
@@ -16288,6 +16420,7 @@ void Model::begin_request() { p_->begin_request(); }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample(t, tp, tk, mp, seed, counter);
 }
+void Model::set_noskip(int on) { p_->noskip_on.store(on, std::memory_order_relaxed); }   // (local) opener
 void Model::set_penalties(int last_n, float repeat, float freq, float present) {
     const bool on = last_n > 0 && (repeat != 1.0f || freq != 0.0f || present != 0.0f);
     p_->pen_n = on ? last_n : 0;
