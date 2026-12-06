@@ -9913,6 +9913,12 @@ struct Model::Impl {
                 // lookahead: the guesses made for this layer (when they are for this request), counted on decode
                 const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == next
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
+                // (local) STRATA_DS4_AHEAD_KEEPSKIP (patch_ahead_keepskip.py): the lookahead's guesses still count as cold
+                static const bool ak_on = std::getenv("STRATA_DS4_AHEAD_KEEPSKIP") != nullptr &&
+                                          std::atoi(std::getenv("STRATA_DS4_AHEAD_KEEPSKIP")) != 0;
+                const uint8_t* fk = ak_on && !ahead_for.empty() && li < (int) ahead_for.size() && ahead_for[(size_t) li] == next
+                                        ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
+                auto cold_ = [&](const Layer& l_, int e_) { return !in_ram(l_, e_) || (fk != nullptr && e_ < 1024 && (fk[e_] & 8)); };
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
                 int tok_of[kWin * kPicks];
@@ -10075,9 +10081,9 @@ struct Model::Impl {
                                 ++st.store_zc;
                                 continue;
                             }
-                            if (!keep_anyway[i] && ((light && !in_ram(l, e)) || (rsk && under(i, e, ram_w_t)))) {
+                            if (!keep_anyway[i] && ((light && cold_(l, e)) || (rsk && under(i, e, ram_w_t)))) {
                                 ++st.skipped;
-                                if (light && !in_ram(l, e)) {   // (local) the SSD's
+                                if (light && cold_(l, e)) {   // (local) the SSD's
                                     ++st.skipped_disk;
                                     sk_dk[t * kPicks + i] = 1;
                                 }
