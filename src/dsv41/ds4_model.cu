@@ -1375,6 +1375,10 @@ struct Model::Impl {
     // default 0.2) are deferred: the lane answers the heavy ones as before, then computes the light ones into resps_late.
     bool pend_on = false;
     int pend_il = -1, pend_slot = 0, pend_T = 0;
+    // (local) STRATA_DS4_WSPLIT (patch_a2.py): the phase layer() runs (0 all, 1 up to the routing, 2 the rest), the half's
+    // first row in the window (Engram rows, the verify backups), the second half's plan
+    int a2_phase = 0, a2_row0 = 0;
+    WinPlan wplanB;
     unsigned pend_sq = 0;
     Resp* pend_src = nullptr;
     Resp* resps_late = nullptr;
@@ -1474,9 +1478,10 @@ struct Model::Impl {
         return k;
     }
     unsigned seq_issued = 0;
-    std::atomic<int> layer_of[kRing];
+    static constexpr int kTagRing = 256;   // (local) STRATA_DS4_WSPLIT: a split window's 80 numbers outrun the 64-slot ring
+    std::atomic<int> layer_of[kTagRing];
     std::atomic<int> noskip_on{0};     // (local) opener=N: the skips and DEFER off (set by the serve loop)
-    std::atomic<int> spec_of[kRing];   // (local) 1: the request is a draft's verification window (spec_win)
+    std::atomic<int> spec_of[kTagRing];   // (local) 1: the request is a draft's verification window (spec_win)
     // (local) STRATA_DS4_WIN_CUT: the verify window's rows still computed (the lane lowers it; verify() sets it to T and
     // keeps its acceptance inside it), the chance each row is reached (the drafts' confidences multiplied) and the
     // last draft()'s confidences
@@ -9881,7 +9886,7 @@ struct Model::Impl {
                 continue;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
-            const int li = layer_of[next % kRing].load(std::memory_order_acquire);
+            const int li = layer_of[next % kTagRing].load(std::memory_order_acquire);
             Resp& rp = resps[next % kRing];
             if (db_watch) {   // (DEFER_BUDGET: only a request for the layer right after the deferred one says something)
                 db_watch = false;
@@ -9975,7 +9980,7 @@ struct Model::Impl {
                 // STRATA_DS4_DRAFT_ALL=1: every window (T > 1) counts as one - for --score --window n.
                 static const float d_ram_w = env_f("STRATA_DS4_DRAFT_RAM_W", 0.0f), d_dsk_w = env_f("STRATA_DS4_DRAFT_DISK_W", 0.0f);
                 static const bool d_all = std::getenv("STRATA_DS4_DRAFT_ALL") != nullptr;
-                const bool draft_win = T > 1 && (d_all || spec_of[next % kRing].load(std::memory_order_relaxed) != 0);
+                const bool draft_win = T > 1 && (d_all || spec_of[next % kTagRing].load(std::memory_order_relaxed) != 0);
                 // (local) STRATA_DS4_WIN_CUT=K (0 off): a verify window's tail rows stop being computed on the CPU lane once
                 // their own new experts (those no earlier row of the window takes; RAM 1, not in RAM STRATA_DS4_WIN_CUT_DW)
                 // a layer, averaged over the layers so far and times the layers left, cost more than K x the chance the
@@ -11717,8 +11722,8 @@ struct Model::Impl {
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = ++seq_issued;
-            spec_of[dp.seq[il] % kRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            spec_of[dp.seq[il] % kTagRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
+            layer_of[dp.seq[il] % kTagRing].store(il, std::memory_order_release);
         }
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
         if (dump_d != nullptr && h_dump == nullptr &&
@@ -11971,8 +11976,8 @@ struct Model::Impl {
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = ++seq_issued;
-            spec_of[dp.seq[il] % kRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            spec_of[dp.seq[il] % kTagRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
+            layer_of[dp.seq[il] % kTagRing].store(il, std::memory_order_release);
         }
         int cur = d_dev;   // the device the blocks' rows are on
         const size_t nh = (size_t) NR * H * D * 4, np = (size_t) NR * 8 * 4;
@@ -14307,8 +14312,8 @@ struct Model::Impl {
         const unsigned base = (seq_issued + (unsigned) kRing) & ~(unsigned) (kRing - 1);   // (above seq_issued, a multiple)
         for (unsigned q = seq_issued + 1; q <= base; ++q) {   // (skipped: empty requests the service thread answers)
             const int slot = (int) (q % kRing);
-            spec_of[slot].store(0, std::memory_order_relaxed);
-            layer_of[slot].store(-1, std::memory_order_release);
+            spec_of[q % kTagRing].store(0, std::memory_order_relaxed);
+            layer_of[q % kTagRing].store(-1, std::memory_order_release);
             reqs[slot].T = 0;
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &reqs[slot].seq = q;
@@ -14347,8 +14352,8 @@ struct Model::Impl {
             }
             if (wp.async) {
                 wp.seq[il] = ++seq_issued;
-                spec_of[wp.seq[il] % kRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                spec_of[wp.seq[il] % kTagRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
+                layer_of[wp.seq[il] % kTagRing].store(il, std::memory_order_release);
             }
         }
     }
@@ -14761,7 +14766,23 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
-        plan_window(p0, T, wplan);
+        const int a2h = a2_split(T);   // (local) STRATA_DS4_WSPLIT
+        if (a2h > 0) {
+            const unsigned base = seq_issued;
+            wplanB.nrow = 0;
+            plan_window(p0, a2h, wplan);
+            plan_window(p0 + a2h, T - a2h, wplanB);
+            for (int il = 0; il < g.nl; ++il) {   // A(l), B(l) in turn: the service thread answers them in that order
+                wplan.seq[il] = base + 1 + 2 * (unsigned) il;
+                wplanB.seq[il] = base + 2 + 2 * (unsigned) il;
+                for (const unsigned q : {wplan.seq[il], wplanB.seq[il]}) {
+                    spec_of[q % kTagRing].store(spec_win ? 1 : 0, std::memory_order_relaxed);
+                    layer_of[q % kTagRing].store(il, std::memory_order_release);
+                }
+            }
+            seq_issued = base + 2 * (unsigned) g.nl;
+        } else
+            plan_window(p0, T, wplan);
         prof_window = prof_on && T == 1;
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
@@ -14785,7 +14806,9 @@ struct Model::Impl {
                 if (on) strata::ds4::seq_base_dev = nullptr, strata::ds4::pos_base_dev = nullptr, strata::ds4::row_stage_on = false;
             }
         } seq_off{win_aligned};
-        if (graph_on()) {
+        if (a2h > 0) {
+            if (!forward_a2(p0, T, a2h, err)) return false;
+        } else if (graph_on()) {
             if (!forward_graph(p0, T, err)) return false;
         } else if (par) {
             if (!forward_par(p0, T, err)) return false;
@@ -14825,6 +14848,76 @@ struct Model::Impl {
         const size_t n = (size_t) T * g.hc * g.dim;
         for (size_t i = 0; i < n; ++i) { const float v = hp[i]; if (!(v == v)) ++nf; else if (std::fabs(v) > mx) mx = std::fabs(v); }
         std::fprintf(stderr, "DBG hmax %s T=%d max=%.4g nonfinite=%zu h0=%g\n", tag, T, mx, nf, hp[0]);
+    }
+    // (local) STRATA_DS4_WSPLIT (patch_a2.py): the first half's rows of a window split in two, 0: not split
+    int a2_split(int T) {
+        static const int on = (int) env_f("STRATA_DS4_WSPLIT", 0.0f);
+        static const int tmin = std::max(2, (int) env_f("STRATA_DS4_WSPLIT_MIN_T", 2.0f));
+        static const int hfix = (int) env_f("STRATA_DS4_WSPLIT_H", 0.0f);
+        if (on <= 0 || T < tmin || par || devs.size() != 1 || graph_mode() != 0 || seq_align() || sync_decode ||
+            T > async_max_t || prof_on || dump_h != nullptr)
+            return 0;
+        for (int il = 0; il < g.nl; ++il)
+            if (L[(size_t) il].nm != 1 || L[(size_t) il].dev != 0) return 0;
+        const int h = hfix > 0 ? hfix : (T + 1) / 2;
+        return std::max(1, std::min(T - 1, h));
+    }
+    bool forward_a2(int64_t p0, int T, int h, std::string& err) {
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        cudaStream_t s = d.st;
+        const int D = g.dim, H = g.hc, TB = T - h;
+        CK(emb_upload(d.emb_rows, h_emb, (size_t) T * D * 2, s));
+        embed(d.emb_rows, T, d.h, D, H, s);
+        init_pre(d.pre, T, s);
+        // the second half's view: the same buffers, its rows h on (the ones a phase leaves for the next, or a layer for
+        // the next layer; a phase's own scratch is shared - the halves run one after the other on the stream)
+        Dev b = d;
+        auto off = [&](auto*& p, size_t per) { if (p != nullptr) p += (size_t) h * per; };
+        off(b.h, (size_t) H * D); off(b.h2, (size_t) H * D); off(b.x, (size_t) D); off(b.pre, 8);
+        off(b.topk, (size_t) topk_stride()); off(b.cand, (size_t) cand_stride());
+        off(b.ridx, (size_t) kPicks); off(b.rw, (size_t) kPicks); off(b.plan_ptr, (size_t) kPicks);
+        off(b.sh_out, (size_t) D); off(b.moe_out, (size_t) D);
+        off(b.f_pre, 8); off(b.f_post, 8); off(b.f_comb, 64); off(b.a_pre, 8); off(b.a_post, 8); off(b.a_comb, 64);
+        off(b.def_post, 8); off(b.tap, (size_t) D);
+        struct Pend { bool on; int il, slot, T; unsigned sq; Resp* src; };
+        Pend pa{pend_on, pend_il, pend_slot, pend_T, pend_sq, pend_src}, pb{false, -1, 0, 0, 0u, nullptr};
+        const size_t nt = g.d_targets.size();
+        auto run = [&](bool second, int il, int phase) -> bool {
+            Pend& me = second ? pb : pa;
+            pend_on = me.on; pend_il = me.il; pend_slot = me.slot; pend_T = me.T; pend_sq = me.sq; pend_src = me.src;
+            if (second) std::swap(devs[0], b);
+            a2_phase = phase;
+            a2_row0 = second ? h : 0;
+            float* taps0 = h_taps;
+            if (second && h_taps != nullptr) h_taps += (size_t) h * nt * D;
+            const int tx = second ? TB : h;
+            bool ok = phase != 1 || tap(devs[0], il, tx, err);
+            ok = ok && layer(L[(size_t) il], 0, second ? p0 + h : p0, tx, second ? wplanB : wplan, err);
+            h_taps = taps0;
+            a2_phase = 0;
+            a2_row0 = 0;
+            if (second) std::swap(devs[0], b);
+            me = Pend{pend_on, pend_il, pend_slot, pend_T, pend_sq, pend_src};
+            return ok;
+        };
+        bool ok = run(false, 0, 1) && run(true, 0, 1);
+        for (int il = 0; ok && il < g.nl; ++il) {
+            ok = run(false, il, 2) && (il + 1 >= g.nl || run(false, il + 1, 1)) && run(true, il, 2) &&
+                 (il + 1 >= g.nl || run(true, il + 1, 1));
+        }
+        if (ok && pb.on) {   // (cannot happen: DEFER takes no last layer; added now so nothing is lost)
+            std::swap(devs[0], b);
+            wait_seq(&pb.src[pb.slot].seq, pb.sq, s);
+            defer_add(devs[0].h, pb.src + pb.slot, devs[0].def_post, nullptr, D, H, pb.T, s);
+            std::swap(devs[0], b);
+        }
+        pend_on = pa.on; pend_il = pa.il; pend_slot = pa.slot; pend_T = pa.T; pend_sq = pa.sq; pend_src = pa.src;
+        if (!ok) return false;
+        static long a2_n = 0;
+        if (++a2_n == 20 || a2_n % 500 == 0) std::fprintf(stderr, "ds4: (local) A2: %ld windows split\n", a2_n);
+        // (B's h / h2 moved in step with A's - the same swaps: devs[0].h holds the whole window's rows)
+        return head_rows_dev(head_dev, T, err);
     }
     bool forward_serial(int64_t p0, int T, std::string& err) {
         const int D = g.dim, H = g.hc;
@@ -15081,7 +15174,7 @@ struct Model::Impl {
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
         finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) (r0 + a2_row0) * win_rb() : nullptr);
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -15117,9 +15210,11 @@ struct Model::Impl {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
                         float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
-                        float* rows = l.c_rows + (size_t) r0 * HD;
-                        CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
-                        CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                        float* rows = l.c_rows + (size_t) (r0 + a2_row0) * HD;
+                        if (a2_row0 == 0) {   // (A2: the window's snapshot is its first half's)
+                            CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
+                            CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                        }
                         CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(rows + (size_t) kWin * HD, cgr, nr, cudaMemcpyDeviceToDevice, s));
                     }
@@ -15337,227 +15432,21 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
-    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    // (local) STRATA_DS4_WSPLIT: a decode layer's second part (the async path from the routing on): the wait for the CPU lane,
+    // the experts' sum, the streams' post-mixing, DEFER's landing (layer()'s own tail before patch_a2.py)
+    bool layer_moe(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int nm = L0.nm;
-        const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
+        const int D = g.dim, H = g.hc, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
-        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
-        static const bool defer_early = std::getenv("STRATA_DS4_DEFER_EARLY") != nullptr;   // (local) test: add it before the attention
-        if (pend_on && mi == 0 && (l.il != pend_il + 1 || defer_early)) {   // (local) a deferred part not taken by its next layer: add it as it was
-            pend_on = false;
-            wait_seq(&pend_src[pend_slot].seq, pend_sq, s);
-            defer_add(d.h, pend_src + pend_slot, d.def_post, nullptr, D, H, pend_T, s);
-        }
-        if (mi == 0 && defer_mode() == 4)   // (local) mode 4: a part whose landing layer this forward will not reach in order
-            for (int i = 0; i < 4; ++i)
-                if (q4[i].on && (l.il <= q4[i].il || l.il > q4[i].il + defer_k())) {
-                    q4[i].on = false;
-                    wait_seq(&resps_late[q4[i].slot].seq, q4[i].sq, s);
-                    defer_add(d.h, resps_late + q4[i].slot, d.def_c + (size_t) i * q4_stride, nullptr, D, H, q4[i].T, s);
-                }
-        if (ds4_dbg("DS4_DBG_SLOTS") && l.il < 2 && l.lay.fmt == gg::kFmtMXFP4) {   // DBG: a resident expert's bytes against its file's
-            ds4_metal_flush();
-            int shown = 0;
-            for (int e = 0; e < l.n_exp && shown < 3; ++e) {
-                if (l.slot[(size_t) e] < 0) continue;
-                std::vector<uint8_t> want(l.blob, 0);
-                read_mx_file(l, e, want.data());
-                const uint8_t* have = (const uint8_t*) strata::gpu::host_view(sat(l, l, l.slot[(size_t) e], unit(l)));
-                size_t bad = 0, first = 0;
-                for (size_t i = 0; i < l.blob; ++i)
-                    if (want[i] != have[i]) { if (!bad) first = i; ++bad; }
-                std::fprintf(stderr, "DBG slot il=%d e=%d slot=%d blob=%zu mismatching bytes=%zu first=%zu\n", l.il, e, l.slot[(size_t) e], l.blob, bad, first);
-                ++shown;
-            }
-        }
-        if (ds4_dbg("DS4_TRACE_DISP")) std::fprintf(stderr, "TRACE layer %d p0=%lld T=%d\n", l.il, (long long) p0, T);
-        if (ds4_dbg("DS4_DBG_H") && mi == 0 && (l.il < 2 || ds4_dbg("DS4_DBG_ALL"))) {   // DBG
-            std::vector<float> hv((size_t) T * H * D);
-            cudaSetDevice(d.id);
-            ds4_metal_flush();
-            {
-                const float* hvp = (const float*) strata::gpu::host_view(d.h);
-                if (hvp) std::memcpy(hv.data(), hvp, hv.size() * 4);
-            }
-            int nf = 0, nzv = 0;
-            float mx = 0.0f;
-            size_t firstnan = 0, lastnan = 0;
-            for (size_t i = 0; i < hv.size(); ++i) {
-                const float v = hv[i];
-                if (!(v == v)) { if (nf == 0) firstnan = i; lastnan = i; ++nf; continue; }
-                if (v != 0.0f) ++nzv;
-                if (std::fabs(v) > mx) mx = std::fabs(v);
-            }
-            std::fprintf(stderr, "DBG h: il=%d dev=%d h=%p p0=%lld T=%d p0tok=%d zeros=%zu ninf=%d max=%.4g first=%.5g %.5g nan_range=%zu..%zu\n",
-                         l.il, (int) l.dev, (void*) d.h, (long long) p0, T, toks.empty() ? -1 : toks[(size_t) p0],
-                         hv.size() - (size_t) nzv - (size_t) nf, nf, mx, hv[0], hv.size() > 1 ? hv[1] : 0.0f, firstnan, lastnan);
-        }
-        prof_mark(d, 0);
-        // Engram
-        if (l.eg >= 0) {
-            const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
-            const size_t per = (size_t) cols * (ehd + ehd / 32);
-            eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
-            uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg]);
-            dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * ehd);
-            dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
-            if (ds4_dbg("DS4_DBG_EG")) {
-                dbg_nf("eg_x", l.il, d.eg_x, (size_t) T * cols * ehd);
-                const float* xv = (const float*) strata::gpu::host_view(d.eg_x);
-                for (size_t i = 0; i < (size_t) T * cols * ehd; ++i)
-                    if (!std::isfinite(xv[i])) {
-                        const size_t t = i / ((size_t) cols * ehd), c = (i / ehd) % cols;
-                        const uint8_t* dv = (const uint8_t*) strata::gpu::host_view(d.eg_rows) + (t * cols + c) * ehd;
-                        const uint8_t* hv = src + t * per + c * ehd;
-                        std::fprintf(stderr, "DBG eg bad x: t=%zu c=%zu e=%zu | dev/host row bytes:", t, c, i % ehd);
-                        for (int b = 0; b < 80; ++b) std::fprintf(stderr, "%s%02x/%02x", b % 18 == 0 ? " |" : " ", dv[b], hv[b]);
-                        std::fprintf(stderr, "\n");
-                        break;
-                    }
-            }
-            if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
-            if (ds4_dbg("DS4_DBG_EG")) dbg_nf("eg_kv", l.il, d.eg_kv, (size_t) T * (H + 1) * D);
-            dump_sub(d, "eg_kv", l.il, p0, T, d.eg_kv, (size_t) T * (H + 1) * D * 4);
-            dump_sub(d, "eg_h0", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-            dump_sub(d, "eg_w", l.il, p0, 1, l.eg_w, (size_t) H * D * 4);
-            engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
-            dump_sub(d, "eg_h", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-            if (ds4_dbg("DS4_DBG_EG")) dbg_nf("h_after_gate", l.il, d.h, (size_t) T * H * D);
-        }
-        dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-        dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
-        // attention
-#if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
-                     g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
-#else
-        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
-                     d.a_pre, d.a_post, d.a_comb, s);
-#endif
-        dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
-        dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
-        dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
-        dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
-        hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
-        dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
-        dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
-        {
-            x3::MvJob j[4];
-            int nj = 0;
-            j[nj++] = job(l.wq_a, d.x, d.qr, T, D, g.q_lora);
-            j[nj++] = job(l.wkv, d.x, d.kvr, T, D, HD);
-            if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
-            if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
-            if (!mv_n(d, j, nj, err)) return false;
-        }
-        dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
-        dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
-        Finish fq;
-        fq.w = l.q_norm;
-        fq.eps = g.eps;
-        finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
-        dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
-        if (NHL > 0) {
-            if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
-            Finish fr;
-            fr.rd = g.rd;
-            fr.pos = (int) p0;
-            fr.vpp = NHL;
-            fr.freqs = freqs;
-            if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
-            else
-                for (int t = 0; t < T; ++t) {   // (--parallel: each row by its own position)
-                    fr.pos = (int) wp.rpos[t];
-                    finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
-                }
-        }
-        if (NHL > 0) dump_sub(d, "q", l.il, p0, T, d.q, (size_t) T * HQ * 4);
-        if (wp.nrow == 0) {
-            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
-        } else {   // (--parallel: each row its own conversation's attention, then its new rows to the other groups -
-                   //  a conversation's run of rows, a verify window's, as that window: the k-th run's snapshot k)
-            for (int t = 0, k = 0; t < T; ++k) {
-                int u = t + 1;
-                while (u < T && wp.rseq[u] == wp.rseq[t]) ++u;
-                if (!attn_core(l, mi, d, wp.rpos[t], u - t, t, wp, attn_seq(L0, mi, wp.rseq[t]), err, k)) return false;
-                t = u;
-            }
-            if (!multi_put(l, mi, d, wp, err)) return false;
-        }
-        if (NHL > 0) {
-            x3::MvJob j[16];
-            const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
-            if (!mv_n(d, j, OG, err)) return false;
-            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
-        } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
-        dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
-        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
-        std::swap(d.h, d.h2);
-        if (mi == 0 && defer_mode() == 4)   // (local) mode 4: the pending parts' weights through this attention's mixing
-            for (int i = 0; i < 4; ++i)
-                if (q4[i].on) defer_mix(d.def_c + (size_t) i * q4_stride, d.a_comb, H, q4[i].T, s);
-        if (pend_on && mi == 0 && defer_mode() != 3) {   // (local) STRATA_DS4_DEFER: the previous layer's CPU-lane part, through this attention's mixing
-            pend_on = false;
-            wait_seq(&pend_src[pend_slot].seq, pend_sq, s);
-            defer_add(d.h, pend_src + pend_slot, d.def_post, pend_il + 1 == l.il ? d.a_comb : nullptr, D, H, pend_T, s);
-        }
-        if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
-        dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-        prof_mark(d, 1);
-        // the MoE
-#if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
-                     g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-#else
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                     d.f_pre, d.f_post, d.f_comb, s);
-#endif
-        hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
-        dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
-        dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
-        dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
-        dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
-        if (wp.async) {
-            // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
-            // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
-            // router made), and waits for the answer only before the experts' sum
-            gate_gemv(l, d.x, l.n_exp, D, T, d.glog, 1024, s);
-            const unsigned sq = wp.seq[l.il];
-            const int slot = (int) (sq % kRing);
-            const bool lead = mi == 0;
-            int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
-            for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
-                const Layer* nx = ahead_layer(L0, a);
-                if (nx == nullptr) break;
-                const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
-                float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gate_gemv(*nx, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
-                                                                         // weights instead: the same hit rate)
-                route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
-                na[a - 1] = m;
-            }
-            route_publish(d.glog, l.gate_bias, l.n_exp, route_k_pub(l), T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
-                          na[1]);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
-            prof_mark(d, 2);
+        const unsigned sq = wp.seq[l.il];
+        const int slot = (int) (sq % kRing);
+        const bool lead = mi == 0;
+        (void) p0;
+        (void) ag;
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             const bool defer = lead && nm == 1 && wp.nrow == 0 && T <= kWin && defer_ok(l);   // (local) STRATA_DS4_DEFER
             const bool defer_all = defer && defer_mode() == 1;   // (modes 2/3: the heavy part waited for and summed here as before)
@@ -15718,6 +15607,232 @@ struct Model::Impl {
             }
             prof_mark(d, 5);
             return true;
+    }
+
+    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        if (a2_phase == 2) return layer_moe(L0, mi, p0, T, wp, err);   // (local) STRATA_DS4_WSPLIT: the second part
+        Layer& l = member(L0, mi);
+        Dev& d = devs[(size_t) l.dev];
+        cudaSetDevice(d.id);
+        cudaStream_t s = d.st;
+        const int nm = L0.nm;
+        const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
+        const ArGroup& ag = groups[(size_t) L0.grp].ar;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        static const bool defer_early = std::getenv("STRATA_DS4_DEFER_EARLY") != nullptr;   // (local) test: add it before the attention
+        if (pend_on && mi == 0 && (l.il != pend_il + 1 || defer_early)) {   // (local) a deferred part not taken by its next layer: add it as it was
+            pend_on = false;
+            wait_seq(&pend_src[pend_slot].seq, pend_sq, s);
+            defer_add(d.h, pend_src + pend_slot, d.def_post, nullptr, D, H, pend_T, s);
+        }
+        if (mi == 0 && defer_mode() == 4)   // (local) mode 4: a part whose landing layer this forward will not reach in order
+            for (int i = 0; i < 4; ++i)
+                if (q4[i].on && (l.il <= q4[i].il || l.il > q4[i].il + defer_k())) {
+                    q4[i].on = false;
+                    wait_seq(&resps_late[q4[i].slot].seq, q4[i].sq, s);
+                    defer_add(d.h, resps_late + q4[i].slot, d.def_c + (size_t) i * q4_stride, nullptr, D, H, q4[i].T, s);
+                }
+        if (ds4_dbg("DS4_DBG_SLOTS") && l.il < 2 && l.lay.fmt == gg::kFmtMXFP4) {   // DBG: a resident expert's bytes against its file's
+            ds4_metal_flush();
+            int shown = 0;
+            for (int e = 0; e < l.n_exp && shown < 3; ++e) {
+                if (l.slot[(size_t) e] < 0) continue;
+                std::vector<uint8_t> want(l.blob, 0);
+                read_mx_file(l, e, want.data());
+                const uint8_t* have = (const uint8_t*) strata::gpu::host_view(sat(l, l, l.slot[(size_t) e], unit(l)));
+                size_t bad = 0, first = 0;
+                for (size_t i = 0; i < l.blob; ++i)
+                    if (want[i] != have[i]) { if (!bad) first = i; ++bad; }
+                std::fprintf(stderr, "DBG slot il=%d e=%d slot=%d blob=%zu mismatching bytes=%zu first=%zu\n", l.il, e, l.slot[(size_t) e], l.blob, bad, first);
+                ++shown;
+            }
+        }
+        if (ds4_dbg("DS4_TRACE_DISP")) std::fprintf(stderr, "TRACE layer %d p0=%lld T=%d\n", l.il, (long long) p0, T);
+        if (ds4_dbg("DS4_DBG_H") && mi == 0 && (l.il < 2 || ds4_dbg("DS4_DBG_ALL"))) {   // DBG
+            std::vector<float> hv((size_t) T * H * D);
+            cudaSetDevice(d.id);
+            ds4_metal_flush();
+            {
+                const float* hvp = (const float*) strata::gpu::host_view(d.h);
+                if (hvp) std::memcpy(hv.data(), hvp, hv.size() * 4);
+            }
+            int nf = 0, nzv = 0;
+            float mx = 0.0f;
+            size_t firstnan = 0, lastnan = 0;
+            for (size_t i = 0; i < hv.size(); ++i) {
+                const float v = hv[i];
+                if (!(v == v)) { if (nf == 0) firstnan = i; lastnan = i; ++nf; continue; }
+                if (v != 0.0f) ++nzv;
+                if (std::fabs(v) > mx) mx = std::fabs(v);
+            }
+            std::fprintf(stderr, "DBG h: il=%d dev=%d h=%p p0=%lld T=%d p0tok=%d zeros=%zu ninf=%d max=%.4g first=%.5g %.5g nan_range=%zu..%zu\n",
+                         l.il, (int) l.dev, (void*) d.h, (long long) p0, T, toks.empty() ? -1 : toks[(size_t) p0],
+                         hv.size() - (size_t) nzv - (size_t) nf, nf, mx, hv[0], hv.size() > 1 ? hv[1] : 0.0f, firstnan, lastnan);
+        }
+        prof_mark(d, 0);
+        // Engram
+        if (l.eg >= 0) {
+            const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
+            const size_t per = (size_t) cols * (ehd + ehd / 32);
+            eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
+            uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
+            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) (t + a2_row0) * per, (size_t) cols * ehd,
+                                   cudaMemcpyHostToDevice, s));
+            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
+            for (int t = 0; t < T; ++t)
+                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) (t + a2_row0) * per + (size_t) cols * ehd,
+                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg]);
+            dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * ehd);
+            dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
+            if (ds4_dbg("DS4_DBG_EG")) {
+                dbg_nf("eg_x", l.il, d.eg_x, (size_t) T * cols * ehd);
+                const float* xv = (const float*) strata::gpu::host_view(d.eg_x);
+                for (size_t i = 0; i < (size_t) T * cols * ehd; ++i)
+                    if (!std::isfinite(xv[i])) {
+                        const size_t t = i / ((size_t) cols * ehd), c = (i / ehd) % cols;
+                        const uint8_t* dv = (const uint8_t*) strata::gpu::host_view(d.eg_rows) + (t * cols + c) * ehd;
+                        const uint8_t* hv = src + t * per + c * ehd;
+                        std::fprintf(stderr, "DBG eg bad x: t=%zu c=%zu e=%zu | dev/host row bytes:", t, c, i % ehd);
+                        for (int b = 0; b < 80; ++b) std::fprintf(stderr, "%s%02x/%02x", b % 18 == 0 ? " |" : " ", dv[b], hv[b]);
+                        std::fprintf(stderr, "\n");
+                        break;
+                    }
+            }
+            if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
+            if (ds4_dbg("DS4_DBG_EG")) dbg_nf("eg_kv", l.il, d.eg_kv, (size_t) T * (H + 1) * D);
+            dump_sub(d, "eg_kv", l.il, p0, T, d.eg_kv, (size_t) T * (H + 1) * D * 4);
+            dump_sub(d, "eg_h0", l.il, p0, T, d.h, (size_t) T * H * D * 4);
+            dump_sub(d, "eg_w", l.il, p0, 1, l.eg_w, (size_t) H * D * 4);
+            engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
+            dump_sub(d, "eg_h", l.il, p0, T, d.h, (size_t) T * H * D * 4);
+            if (ds4_dbg("DS4_DBG_EG")) dbg_nf("h_after_gate", l.il, d.h, (size_t) T * H * D);
+        }
+        dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
+        dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
+        // attention
+#if defined(STRATA_METAL)
+        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
+                     g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+#else
+        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
+                     d.a_pre, d.a_post, d.a_comb, s);
+#endif
+        dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
+        dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
+        dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
+        dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
+        hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+        dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
+        dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+        {
+            x3::MvJob j[4];
+            int nj = 0;
+            j[nj++] = job(l.wq_a, d.x, d.qr, T, D, g.q_lora);
+            j[nj++] = job(l.wkv, d.x, d.kvr, T, D, HD);
+            if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
+            if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
+            if (!mv_n(d, j, nj, err)) return false;
+        }
+        dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+        dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
+        Finish fq;
+        fq.w = l.q_norm;
+        fq.eps = g.eps;
+        finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+        if (NHL > 0) {
+            if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
+            Finish fr;
+            fr.rd = g.rd;
+            fr.pos = (int) p0;
+            fr.vpp = NHL;
+            fr.freqs = freqs;
+            if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
+            else
+                for (int t = 0; t < T; ++t) {   // (--parallel: each row by its own position)
+                    fr.pos = (int) wp.rpos[t];
+                    finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
+                }
+        }
+        if (NHL > 0) dump_sub(d, "q", l.il, p0, T, d.q, (size_t) T * HQ * 4);
+        if (wp.nrow == 0) {
+            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+        } else {   // (--parallel: each row its own conversation's attention, then its new rows to the other groups -
+                   //  a conversation's run of rows, a verify window's, as that window: the k-th run's snapshot k)
+            for (int t = 0, k = 0; t < T; ++k) {
+                int u = t + 1;
+                while (u < T && wp.rseq[u] == wp.rseq[t]) ++u;
+                if (!attn_core(l, mi, d, wp.rpos[t], u - t, t, wp, attn_seq(L0, mi, wp.rseq[t]), err, k)) return false;
+                t = u;
+            }
+            if (!multi_put(l, mi, d, wp, err)) return false;
+        }
+        if (NHL > 0) {
+            x3::MvJob j[16];
+            const int per = HQ / OG;
+            for (int gi = 0; gi < OG; ++gi)
+                j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
+            if (!mv_n(d, j, OG, err)) return false;
+            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+        } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
+        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        std::swap(d.h, d.h2);
+        if (mi == 0 && defer_mode() == 4)   // (local) mode 4: the pending parts' weights through this attention's mixing
+            for (int i = 0; i < 4; ++i)
+                if (q4[i].on) defer_mix(d.def_c + (size_t) i * q4_stride, d.a_comb, H, q4[i].T, s);
+        if (pend_on && mi == 0 && defer_mode() != 3) {   // (local) STRATA_DS4_DEFER: the previous layer's CPU-lane part, through this attention's mixing
+            pend_on = false;
+            wait_seq(&pend_src[pend_slot].seq, pend_sq, s);
+            defer_add(d.h, pend_src + pend_slot, d.def_post, pend_il + 1 == l.il ? d.a_comb : nullptr, D, H, pend_T, s);
+        }
+        if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+        dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
+        prof_mark(d, 1);
+        // the MoE
+#if defined(STRATA_METAL)
+        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
+                     g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+#else
+        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                     d.f_pre, d.f_post, d.f_comb, s);
+#endif
+        hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+        dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
+        dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
+        dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
+        dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+        if (wp.async) {
+            // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
+            // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
+            // router made), and waits for the answer only before the experts' sum
+            gate_gemv(l, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            const unsigned sq = wp.seq[l.il];
+            const int slot = (int) (sq % kRing);
+            const bool lead = mi == 0;
+            int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
+            for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+                const Layer* nx = ahead_layer(L0, a);
+                if (nx == nullptr) break;
+                const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
+                float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
+                gate_gemv(*nx, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
+                                                                         // weights instead: the same hit rate)
+                route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
+                na[a - 1] = m;
+            }
+            route_publish(d.glog, l.gate_bias, l.n_exp, route_k_pub(l), T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
+                          na[1]);
+            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+            prof_mark(d, 2);
+            if (a2_phase == 1) return true;   // (local) STRATA_DS4_WSPLIT: the routing is out; layer_moe() later
+            return layer_moe(L0, mi, p0, T, wp, err);
         }
         if (nm > 1) {
             err = "a tensor-parallel layer on the host-routed path";
