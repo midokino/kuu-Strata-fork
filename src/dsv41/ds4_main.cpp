@@ -999,6 +999,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                           (double) (s.skipped_disk - s_dec.skipped_disk) / fed);
             out += b;
         }
+        {   // (local) the RAM store a produced token: its hit rate, the MB it read, the CPU lane's wait for them
+            const double sh = (double) (s.store_hits - s_dec.store_hits), sm = (double) (s.store_misses - s_dec.store_misses);
+            const double pr = (double) std::max<long long>(1, produced);
+            if (sh + sm > 0) {
+                std::snprintf(b, sizeof b, " st_hit=%.3f st_mb_tok=%.1f st_wait_ms_tok=%.2f", sh / (sh + sm),
+                              (double) (s.store_bytes - s_dec.store_bytes) / 1e6 / pr, (s.store_wait_ms - s_dec.store_wait_ms) / pr);
+                out += b;
+            }
+        }
         if (s.skip_on >= 0) {   // (... _AUTO: skipping now)
             std::snprintf(b, sizeof b, " skip_on=%d", s.skip_on);
             out += b;
