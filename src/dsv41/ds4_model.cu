@@ -9926,6 +9926,8 @@ struct Model::Impl {
                 uint8_t sh_res[kWin * kPicks];
                 uint8_t sh_sl[kWin * kPicks];
                 float sh_ws[kWin], sh_wl[kWin];
+                uint8_t sk_dk[kWin * kPicks];   // (local) the skip was DISK_SKIP's (patch_stat_disk.py)
+                std::memset(sk_dk, 0, sizeof sk_dk);
                 if (sh_on) {
                     std::memset(sh_res, 0, sizeof sh_res);
                     std::memset(sh_sl, 0, sizeof sh_sl);
@@ -10075,6 +10077,10 @@ struct Model::Impl {
                             }
                             if (!keep_anyway[i] && ((light && !in_ram(l, e)) || (rsk && under(i, e, ram_w_t)))) {
                                 ++st.skipped;
+                                if (light && !in_ram(l, e)) {   // (local) the SSD's
+                                    ++st.skipped_disk;
+                                    sk_dk[t * kPicks + i] = 1;
+                                }
                                 wlost += r.w[t][i];
                                 if (sh_on && sh_n < kWin * kPicks) sh_code[sh_n++] = t * kPicks + i;   // (SKIP_SHARED)
                                 ++sk_n;
@@ -10113,6 +10119,7 @@ struct Model::Impl {
                         picks.push_back({e, code});
                         sh_res[code] = 1;
                         --st.skipped;
+                        if (sk_dk[code]) --st.skipped_disk;
                         sh_wl[t] -= r.w[t][i];
                         if (skip_renorm) rp.scale[t] = sh_wl[t] > 1e-20f && sh_ws[t] - sh_wl[t] > 1e-20f ? sh_ws[t] / (sh_ws[t] - sh_wl[t]) : 1.0f;
                         ++got;

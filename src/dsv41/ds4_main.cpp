@@ -995,7 +995,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             out += b;
         }
         if (s.skipped > s_dec.skipped) {   // (STRATA_DS4_DISK_SKIP_W: experts left out a token)
-            std::snprintf(b, sizeof b, " skipped=%.3f", (double) (s.skipped - s_dec.skipped) / fed);
+            std::snprintf(b, sizeof b, " skipped=%.3f skipped_disk=%.3f", (double) (s.skipped - s_dec.skipped) / fed,
+                          (double) (s.skipped_disk - s_dec.skipped_disk) / fed);
             out += b;
         }
         if (s.skip_on >= 0) {   // (... _AUTO: skipping now)
@@ -1407,7 +1408,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const strata::ds4::Stats s_dec = m.stats();
         const long long io_dec = io_read_bytes();
         auto stat_line = [&]() {
-            std::printf("%s\n", stat_text(t1, s_dec, io_dec, produced, d_off, d_acc).c_str());
+            const std::string st_ = stat_text(t1, s_dec, io_dec, produced, d_off, d_acc);
+            std::printf("%s\n", st_.c_str());
+            static const bool st_log = std::getenv("STRATA_DS4_STAT_LOG") != nullptr;   // (local) into the engine log too
+            if (st_log) std::fprintf(stderr, "%s produced=%lld\n", st_.c_str(), produced);
         };
         bool nan_stop = false;
         // test only: STRATA_TEST_NAN_STOP_AT=<n> takes the NaN stop (the same ERR, reset and state drop) once, on the n-th request
