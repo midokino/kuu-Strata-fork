@@ -9825,6 +9825,7 @@ struct Model::Impl {
                     if (a == 1 && (rk[e] == 0 || rk[e] > i + 1)) rk[e] = (uint8_t) (i + 1);
                     if ((fl[e] & 8) || !file_read(n, e)) continue;
                     fl[e] |= 8;
+                    if (!in_ram(n, e)) fl[e] |= 32;   // (local) not in RAM when asked for (STRATA_DS4_AHEAD_KEEPSKIP)
                     // (DISK_SKIP_AUTO while skipping: not in RAM when asked for - the lookahead's read would hide it)
                     if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
                         fl[e] |= 16;
@@ -9918,7 +9919,7 @@ struct Model::Impl {
                                           std::atoi(std::getenv("STRATA_DS4_AHEAD_KEEPSKIP")) != 0;
                 const uint8_t* fk = ak_on && !ahead_for.empty() && li < (int) ahead_for.size() && ahead_for[(size_t) li] == next
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
-                auto cold_ = [&](const Layer& l_, int e_) { return !in_ram(l_, e_) || (fk != nullptr && e_ < 1024 && (fk[e_] & 8)); };
+                auto cold_ = [&](const Layer& l_, int e_) { return !in_ram(l_, e_) || (fk != nullptr && e_ < 1024 && (fk[e_] & 32)); };
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
                 int tok_of[kWin * kPicks];
