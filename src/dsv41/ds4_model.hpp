@@ -108,6 +108,7 @@ struct Stats {
     // read from the files, of them prefetched early; experts prefetched early
     int64_t ahead_picks = 0, ahead_hit_k = 0, ahead_hit = 0, ahead_hit2 = 0;
     int64_t ahead_cold = 0, ahead_cold_hit = 0, ahead_pf = 0;
+    int64_t pm_cand[16] = {}, pm_dem[17] = {};   // (local) STRATA_DS4_AHEAD_MEAS (patch_ahead_meas.py)
     int64_t ahead_rank_n[16] = {}, ahead_rank_hit[16] = {};   // the next-layer guesses by rank, and how many were picked
     // the RAM store (--ssd-cache), totals since the load: reads asked for and found there (hits), missed (misses), started ahead
     // of use (prefetched) of which used / given up unused, slots given up, bytes read, ms the CPU lane waited for the reads

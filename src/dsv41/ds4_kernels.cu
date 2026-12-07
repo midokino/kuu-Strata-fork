@@ -36,17 +36,32 @@ namespace {
 struct RowStage {
     uint8_t* h = nullptr;
     uint8_t* d = nullptr;
+    const uint8_t* hd = nullptr;   // (local) STRATA_DS4_ROWS_KCOPY: h as the device sees it (mapped)
     size_t cap = 0, cur = 0;
     bool warned = false;
 };
 RowStage g_rows;
+// (local) STRATA_DS4_ROWS_KCOPY (patch_rows_kcopy.py): a slot of the mapped staging block to the device, by a kernel
+__global__ void rows_kcopy_kernel(const unsigned* src, unsigned* dst, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = __ldcv(src + i);
+}
+bool rows_kcopy() {
+    static const bool on = std::getenv("STRATA_DS4_ROWS_KCOPY") != nullptr && std::atoi(std::getenv("STRATA_DS4_ROWS_KCOPY")) != 0;
+    return on;
+}
 // v copied into the window's next slot of the pinned staging block, and that slot to the device by a copy on s: the
 // device slot (nullptr when staging is off or full: the caller passes the struct by value as before)
 template <class S> const S* stage_rows(const S& v, cudaStream_t s) {
     if (!row_stage_on) return nullptr;
     if (g_rows.h == nullptr) {
         const size_t cap = (size_t) 1 << 20;
-        if (cudaHostAlloc((void**) &g_rows.h, cap, cudaHostAllocPortable) != cudaSuccess) return nullptr;
+        if (cudaHostAlloc((void**) &g_rows.h, cap, cudaHostAllocPortable | (rows_kcopy() ? cudaHostAllocMapped : 0)) != cudaSuccess)
+            return nullptr;
+        if (rows_kcopy()) {
+            void* hd = nullptr;
+            if (cudaHostGetDevicePointer(&hd, g_rows.h, 0) != cudaSuccess) return nullptr;
+            g_rows.hd = (const uint8_t*) hd;
+        }
         if (cudaMalloc((void**) &g_rows.d, cap) != cudaSuccess) return nullptr;
         g_rows.cap = cap;
     }
@@ -57,7 +72,10 @@ template <class S> const S* stage_rows(const S& v, cudaStream_t s) {
         return nullptr;
     }
     std::memcpy(g_rows.h + g_rows.cur, &v, sizeof(S));
-    if (cudaMemcpyAsync(g_rows.d + g_rows.cur, g_rows.h + g_rows.cur, sizeof(S), cudaMemcpyHostToDevice, s) != cudaSuccess)
+    if (g_rows.hd != nullptr)   // (ROWS_KCOPY)
+        strata_ds4_launch(rows_kcopy_kernel, 1, 64, 0, s, (const unsigned*) (g_rows.hd + g_rows.cur), (unsigned*) (g_rows.d + g_rows.cur),
+                          (int) ((sizeof(S) + 3) / 4));
+    else if (cudaMemcpyAsync(g_rows.d + g_rows.cur, g_rows.h + g_rows.cur, sizeof(S), cudaMemcpyHostToDevice, s) != cudaSuccess)
         return nullptr;
     const S* p = (const S*) (g_rows.d + g_rows.cur);
     g_rows.cur += sz;
@@ -67,6 +85,18 @@ const Rows kNoRows{};
 const AttnRows kNoAttnRows{};
 }  // namespace
 void row_stage_begin() { g_rows.cur = 0; }
+bool rows_kcopy_on() { return rows_kcopy(); }
+bool h2d_kcopy(void* dst, const void* src, size_t n, cudaStream_t s) {   // (local) STRATA_DS4_ROWS_KCOPY, patch_rows_kcopy2.py
+    if (!rows_kcopy() || n == 0 || (((uintptr_t) dst | (uintptr_t) src | n) & 3) != 0) return false;
+    void* sd = nullptr;
+    if (cudaHostGetDevicePointer(&sd, const_cast<void*>(src), 0) != cudaSuccess || sd == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int nw = (int) (n / 4);
+    strata_ds4_launch(rows_kcopy_kernel, std::min(64, (nw + 255) / 256), 256, 0, s, (const unsigned*) sd, (unsigned*) dst, nw);
+    return true;
+}
 namespace {
 
 constexpr int kThreads = 256;

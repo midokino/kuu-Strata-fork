@@ -2277,7 +2277,7 @@ struct Model::Impl {
     template <class T>
     bool halloc(T*& p, size_t n, std::string& err) {
         void* v = nullptr;
-        if (cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocPortable) != cudaSuccess) {
+        if (cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocPortable | (strata::ds4::rows_kcopy_on() ? cudaHostAllocMapped : 0)) != cudaSuccess) {
             err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
             return false;
         }
@@ -9829,7 +9829,10 @@ struct Model::Impl {
                     // (DISK_SKIP_AUTO while skipping: not in RAM when asked for - the lookahead's read would hide it)
                     if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
                         fl[e] |= 16;
-                    if (store) store->prefetch(j, e);
+                    static const bool pm_noread = std::getenv("STRATA_DS4_AHEAD_NOREAD") != nullptr &&
+                                                  std::atoi(std::getenv("STRATA_DS4_AHEAD_NOREAD")) != 0;   // (local)
+                    if (pm_noread) {}
+                    else if (store) store->prefetch(j, e);
                     else
                         for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
                     ++st.ahead_pf;
@@ -9920,6 +9923,19 @@ struct Model::Impl {
                 const uint8_t* fk = ak_on && !ahead_for.empty() && li < (int) ahead_for.size() && ahead_for[(size_t) li] == next
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
                 auto cold_ = [&](const Layer& l_, int e_) { return !in_ram(l_, e_) || (fk != nullptr && e_ < 1024 && (fk[e_] & 32)); };
+                // (local) STRATA_DS4_AHEAD_MEAS (patch_ahead_meas.py): the guesses not in RAM by rank, the SSD demand by rank
+                static const bool pm_on = std::getenv("STRATA_DS4_AHEAD_MEAS") != nullptr &&
+                                          std::atoi(std::getenv("STRATA_DS4_AHEAD_MEAS")) != 0;
+                const uint8_t* pm_rk = pm_on && !l.mtp && li < g.nl && !ahead_for.empty() && li < (int) ahead_for.size() &&
+                                               ahead_for[(size_t) li] == next
+                                           ? ahead_rank.data() + (size_t) li * 1024 : nullptr;
+                uint8_t pm_seen[1024];
+                if (pm_rk != nullptr) {
+                    std::memset(pm_seen, 0, sizeof pm_seen);
+                    for (int e = 0; e < l.n_exp && e < 1024; ++e)
+                        if (pm_rk[e] >= 1 && pm_rk[e] <= 16 && l.slot[(size_t) e] < 0 && file_read(l, e) && !in_ram(l, e))
+                            ++st.pm_cand[pm_rk[e] - 1];
+                }
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
                 int tok_of[kWin * kPicks];
@@ -10119,6 +10135,10 @@ struct Model::Impl {
                             else if (fl != nullptr) {
                                 ++st.ahead_cold;
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
+                            }
+                            if (pm_rk != nullptr && e < 1024 && !pm_seen[e] && file_read(l, e) && !in_ram(l, e)) {   // (AHEAD_MEAS)
+                                pm_seen[e] = 1;
+                                ++st.pm_dem[pm_rk[e] <= 16 ? pm_rk[e] : 0];
                             }
                             picks.push_back({e, t * kPicks + i});
                         }
@@ -15711,13 +15731,16 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) (t + a2_row0) * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
+            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]  ((local) h2d_kcopy: ROWS_KCOPY)
+                if (!strata::ds4::h2d_kcopy(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) (t + a2_row0) * per, (size_t) cols * ehd, s))
+                    CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) (t + a2_row0) * per, (size_t) cols * ehd,
+                                       cudaMemcpyHostToDevice, s));
             uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
             for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) (t + a2_row0) * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                if (!strata::ds4::h2d_kcopy(sc + (size_t) t * cols * (ehd / 32), src + (size_t) (t + a2_row0) * per + (size_t) cols * ehd,
+                                            (size_t) cols * (ehd / 32), s))
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) (t + a2_row0) * per + (size_t) cols * ehd,
+                                       (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
             engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg]);
             dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * ehd);
             dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);

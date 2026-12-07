@@ -235,6 +235,8 @@ inline long long pos_arg(long long p) { return pos_base_dev != nullptr ? p - pos
 /// launch order, so the same slot each window) by a copy launched just before the kernel, which reads them from there
 extern bool row_stage_on;
 void row_stage_begin();
+bool rows_kcopy_on();   // (local) STRATA_DS4_ROWS_KCOPY
+bool h2d_kcopy(void* dst, const void* src, size_t n, cudaStream_t s);   // (local) pinned host -> device by a kernel; false: not done
 constexpr int kMaxDim = 8192;
 constexpr int kAhead1 = 16, kAhead = kAhead1 + kPicks;   // a token's guesses for the next layer, then the one after
 struct Req {

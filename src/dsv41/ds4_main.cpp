@@ -1008,6 +1008,23 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 out += b;
             }
         }
+        {   // (local) STRATA_DS4_AHEAD_MEAS: the SSD demand and the guesses not in RAM by rank, a produced token
+            long long dn = 0;
+            for (int i = 0; i < 17; ++i) dn += (long long) (s.pm_dem[i] - s_dec.pm_dem[i]);
+            if (dn > 0) {
+                const double pr = (double) std::max<long long>(1, produced);
+                out += " pm_dem=";
+                for (int i = 0; i < 17; ++i) {
+                    std::snprintf(b, sizeof b, "%s%.2f", i ? "," : "", (double) (s.pm_dem[i] - s_dec.pm_dem[i]) / pr);
+                    out += b;
+                }
+                out += " pm_cand=";
+                for (int i = 0; i < 16; ++i) {
+                    std::snprintf(b, sizeof b, "%s%.2f", i ? "," : "", (double) (s.pm_cand[i] - s_dec.pm_cand[i]) / pr);
+                    out += b;
+                }
+            }
+        }
         if (s.skip_on >= 0) {   // (... _AUTO: skipping now)
             std::snprintf(b, sizeof b, " skip_on=%d", s.skip_on);
             out += b;
