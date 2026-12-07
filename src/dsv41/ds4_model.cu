@@ -10004,6 +10004,18 @@ struct Model::Impl {
                 }
                 if (wc_on) wc_prev = li;
                 const int wc_lv = wc_on ? std::max(1, std::min(T, wc_live.load(std::memory_order_relaxed))) : T;
+                if (sk_tr && !l.mtp && li < g.nl) {   // (local) SKIP_TRACE P line: the request's picks (patch_skip_trace2.py)
+                    std::lock_guard<std::mutex> lk(sk_mu);
+                    std::fprintf(sk_tr, "P %d %d", li, T);
+                    for (int t = 0; t < T; ++t) {
+                        float ws = 0.0f;
+                        for (int i = 0; i < l.k_exp; ++i)
+                            if (r.ids[t][i] >= 0 && r.ids[t][i] < l.n_exp) ws += r.w[t][i];
+                        for (int i = 0; i < l.k_exp; ++i)
+                            std::fprintf(sk_tr, " %d:%.3f", r.ids[t][i], ws > 0.0f ? r.w[t][i] / ws : 0.0f);
+                    }
+                    std::fprintf(sk_tr, "\n");
+                }
                 for (int t = 0; t < T; ++t) {
                     if (t >= wc_lv) continue;   // (WIN_CUT: a row cut at an earlier layer)
                     const bool drow = draft_win && t > 0;
@@ -10088,6 +10100,11 @@ struct Model::Impl {
                                     ++st.skipped_disk;
                                     sk_dk[t * kPicks + i] = 1;
                                 }
+                                if (sk_tr && !l.mtp && li < g.nl) {   // (local) SKIP_TRACE K line
+                                    std::lock_guard<std::mutex> lk(sk_mu);
+                                    std::fprintf(sk_tr, "K %d %d %d %.4f %d\n", li, t, e, wsum > 0.0f ? r.w[t][i] / wsum : 0.0f,
+                                                 (int) sk_dk[t * kPicks + i]);
+                                }
                                 wlost += r.w[t][i];
                                 if (sh_on && sh_n < kWin * kPicks) sh_code[sh_n++] = t * kPicks + i;   // (SKIP_SHARED)
                                 ++sk_n;
@@ -10127,6 +10144,10 @@ struct Model::Impl {
                         sh_res[code] = 1;
                         --st.skipped;
                         if (sk_dk[code]) --st.skipped_disk;
+                        if (sk_tr && !l.mtp && li < g.nl) {   // (local) SKIP_TRACE R line
+                            std::lock_guard<std::mutex> lk(sk_mu);
+                            std::fprintf(sk_tr, "R %d %d %d\n", li, t, e);
+                        }
                         sh_wl[t] -= r.w[t][i];
                         if (skip_renorm) rp.scale[t] = sh_wl[t] > 1e-20f && sh_ws[t] - sh_wl[t] > 1e-20f ? sh_ws[t] / (sh_ws[t] - sh_wl[t]) : 1.0f;
                         ++got;
