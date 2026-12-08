@@ -240,6 +240,48 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+# (local, 11/30) the answer loop stop ("answer_loop_stop": true in the config)
+ANSWER_LOOP_EVERY = 256         # output tokens between two looks at the answer
+ANSWER_LOOP_TAIL = 600          # the answer's last characters looked at (from TAIL + 200 characters on)
+ANSWER_LOOP_SHARE = 0.6         # the share of their 20-char chunks seen earlier in the answer that reads as a loop
+
+
+_ANSWER_CODE = re.compile(r"```.*?(?:```|$)", re.S)   # (local, 11/30) code blocks: repeating code is often meant
+
+ANSWER_REWIND_RUN = 40          # (local, 12/7) the loop rescue: a repeated run's length in characters
+ANSWER_REWIND_LOOK = 1800       # ... looked for in the answer's last this many characters
+
+
+def answer_rewind_cut(text):
+    """(local, 12/7) Where to rewind a looping answer to: in its last ANSWER_REWIND_LOOK characters, the first
+    ANSWER_REWIND_RUN-character run that was written before - the position its first copy began at (None: none found)."""
+    seen = {}
+    start = max(0, len(text) - ANSWER_REWIND_LOOK)
+    for i in range(0, len(text) - ANSWER_REWIND_RUN + 1):
+        g = text[i:i + ANSWER_REWIND_RUN]
+        if i >= start and g in seen:
+            return seen[g]
+        seen.setdefault(g, i)
+    return None
+
+
+def answer_loop_share(text):
+    """The share of the last ANSWER_LOOP_TAIL characters' 20-char chunks (every 10) that appeared earlier in text,
+    code blocks (``` ... ```, or an open one at the end) left out."""
+    text = _ANSWER_CODE.sub("", text)
+    if len(text) < ANSWER_LOOP_TAIL + 200:
+        return 0.0
+    head, tail = text[:-ANSWER_LOOP_TAIL], text[-ANSWER_LOOP_TAIL:]
+    seen = {head[i:i + 20] for i in range(0, max(0, len(head) - 20), 5)}
+    chunks = [tail[i:i + 20] for i in range(0, len(tail) - 20, 10)]
+    hit = 0
+    for c in chunks:
+        if c in seen:
+            hit += 1
+        seen.add(c)
+    return hit / max(1, len(chunks))
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 
@@ -1664,6 +1706,9 @@ class StrataEngine:
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
+        op = sampling.get("strata_opener")    # (local, 11/30) the answer's first N tokens without the DeepSeek skips
+        if isinstance(op, int) and not isinstance(op, bool) and op > 0:
+            keys += f" opener={op}"
         rp = sampling.get("repetition_penalty")
         rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
         pf = sampling.get("frequency_penalty")
@@ -4882,6 +4927,9 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.answer_opener = 0          # (local, 11/30) N > 0: every answer's first N tokens without the DeepSeek skips
+        self.answer_loop_stop = False   # (local, 11/30) an answer looping whole sentences ends as "length"
+        self.answer_loop_rescue = 0     # (local, 12/7) ... after up to this many rewinds to before the repeated stretch
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -6298,6 +6346,12 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        ans_text, ans_next, ans_looped, ans_share = "", ANSWER_LOOP_EVERY, False, 0.0   # (local, 11/30) the loop stop
+        # (local, 12/7) the loop rescue: rewinds done; the prompt and seg index the answer's content began at; the rewrites'
+        # base (that prompt and the tokens before the content); a rewind asked for at the break; its cut
+        ans_rescues, ans_prompt, ans_seg0, ans_base, ans_rescue, ans_cut = 0, None, None, None, False, None
+        if self.answer_opener and not (sampling or {}).get("strata_opener"):   # (local, 11/30) the opener without skips
+            sampling = {**(sampling or {}), "strata_opener": int(self.answer_opener)}
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -6464,7 +6518,26 @@ class Service:
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
+                                    if self.answer_loop_stop and ev.kind == "content":   # (local, 11/30)
+                                        if ans_prompt is None and ans_base is None:   # (local, 12/7) where the answer began
+                                            ans_prompt, ans_seg0 = prompt, max(0, len(seg) - 1)
+                                        ans_text += ev.text or ""
                                     yield "event", ev
+                                if self.answer_loop_stop and n >= ans_next:   # (local, 11/30) the answer loop stop
+                                    ans_next = n + ANSWER_LOOP_EVERY
+                                    ans_share = answer_loop_share(ans_text)
+                                    if ans_share >= ANSWER_LOOP_SHARE:
+                                        # (local, 12/7) the loop rescue: rewind instead, while rewinds are left
+                                        can = (ans_rescues < self.answer_loop_rescue and n < max_new and not cancel.is_set()
+                                               and (ans_base is not None or (ans_prompt is prompt and ans_seg0 is not None)))
+                                        if can and not (parser.clean and not detok.pending()):
+                                            ans_next = n + 1        # at the next clean point
+                                        elif can and (ans_cut := answer_rewind_cut(ans_text)) is not None:
+                                            ans_rescue = True
+                                            break
+                                        else:
+                                            ans_looped = True
+                                            break
                                 if evs:
                                     last_out = time.perf_counter()
                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
@@ -6550,6 +6623,25 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if ans_rescue and not cancel.is_set() and n < max_new:   # (local, 12/7) the loop rescue
+                            ans_rescue = False
+                            ans_rescues += 1
+                            if ans_base is None:
+                                ans_base = list(ans_prompt) + list(seg[:ans_seg0])
+                            keep = ans_text[:ans_cut]
+                            shown = keep[-20:].replace("\n", " ").strip()
+                            where = f"「…{shown}」の後から" if shown else "最初から"
+                            note = f"\n\n〔同じ文の繰り返しを検知したので、{where}書き直しました（{ans_rescues} 回目）〕\n\n"
+                            yield "event", Event("content", note)
+                            print(f"[strata] the answer repeated whole passages (share={ans_share:.2f}) at {n} tokens: "
+                                  f"rewinding it to {len(keep)} of {len(ans_text)} characters and writing on "
+                                  f"(answer_loop_rescue {ans_rescues}/{self.answer_loop_rescue})", flush=True)
+                            with self.status_lock:
+                                st["loop_rescues"] = ans_rescues
+                            ans_text = keep
+                            ans_next = n + ANSWER_LOOP_EVERY
+                            prompt = ans_base + self.tok.encode(keep)
+                            continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -6629,6 +6721,9 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif ans_looped:
+                        print(f"[strata] the answer repeated whole passages (share={ans_share:.2f}) at {n} tokens: "
+                              "ended as \"length\" (answer_loop_stop)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -6672,6 +6767,7 @@ class Service:
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
+                                "loop_stopped": round(ans_share, 2) if ans_looped else None,   # (local, 11/30)
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -6780,6 +6876,8 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        if ans_looped:
+            done["loop_stopped"] = round(ans_share, 2)   # (local, 11/30) the answer loop stop ended it
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         if rejected:
@@ -7241,6 +7339,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
+            if x.get("loop_stopped") is not None:
+                last["strata_loop_stopped"] = x["loop_stopped"]     # (local, 11/30) the answer loop stop ended the reply
             yield last
     if not answered_done and not cancel.is_set():
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
@@ -8636,6 +8736,9 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+            prefix = req.get("strata_answer_prefix")   # (local, 12/7) the answer starts with this text (thinking off): a continuation
+            if isinstance(prefix, str) and prefix and not force:
+                force = prefix
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
@@ -10407,6 +10510,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    op = cfg.get("answer_opener_noskip", 0)                    # (local, 11/30) the opener (an engine without it ignores the key)
+    svc.answer_opener = int(op) if isinstance(op, int) and not isinstance(op, bool) and op > 0 else 0
+    svc.answer_loop_stop = bool(cfg.get("answer_loop_stop", False))   # (local, 11/30)
+    svc.answer_loop_rescue = int(cfg.get("answer_loop_rescue", 0) or 0)   # (local, 12/7)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group

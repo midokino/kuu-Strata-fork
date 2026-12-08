@@ -23,6 +23,7 @@
   "chat.projectionOff": "プロジェクションオフ",
   "chat.projectionOn": "プロジェクションオン",
   "chat.stopped": "停止しました",
+  "chat.loopStopped": "同じ文の繰り返しを検知して止めました",
   "chat.stoppedLower": "停止",
   "chat.tokens": "{n} トークン",
   "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},

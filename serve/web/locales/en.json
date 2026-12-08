@@ -23,6 +23,7 @@
   "chat.projectionOff": "projection off",
   "chat.projectionOn": "projection on",
   "chat.stopped": "Stopped",
+  "chat.loopStopped": "stopped: the answer was repeating itself",
   "chat.stoppedLower": "stopped",
   "chat.tokens": "{n} tokens",
   "chat.toolCalls": {

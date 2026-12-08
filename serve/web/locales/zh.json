@@ -23,6 +23,7 @@
   "chat.projectionOff": "投影关闭",
   "chat.projectionOn": "投影开启",
   "chat.stopped": "已停止",
+  "chat.loopStopped": "已停止：回答在重复同样的内容",
   "chat.stoppedLower": "已停止",
   "chat.tokens": "{n} 个 token",
   "chat.toolCalls": {"other": "{n} 次工具调用"},

@@ -538,7 +538,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
                    disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
                    timeout: ["st-badge--queued", "Timeout"]};
     body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
-      const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
+      const [cls, text] = r.loop_stopped != null ? ["st-badge--error", "Loop"] : badge[r.finish] || ["", r.finish || "–"];   // (local, 11/30)
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
       const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
       // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
@@ -1257,6 +1257,7 @@ async function generateReply() {
         try { j = JSON.parse(data); } catch (e) { continue; }
         if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
         if (j.usage) usage = j.usage;
+        if (j.strata_loop_stopped != null) m.loopStopped = true;   // (local, 11/30) the server's answer loop stop ended it
         if (j.strata_mcp) {
           onTool(m, j.strata_mcp);
           // an interjection waited for a running tool: it has its result now, so the answer can stop
@@ -1295,6 +1296,7 @@ async function generateReply() {
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
+  if (m.loopStopped) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.loopStopped", "stopped: the answer was repeating itself")}`;   // (local, 11/30)
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;

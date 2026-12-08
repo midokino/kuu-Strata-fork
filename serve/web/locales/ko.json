@@ -23,6 +23,7 @@
   "chat.projectionOff": "프로젝션 꺼짐",
   "chat.projectionOn": "프로젝션 켜짐",
   "chat.stopped": "중지됨",
+  "chat.loopStopped": "중지됨: 답변이 같은 내용을 반복했습니다",
   "chat.stoppedLower": "중지됨",
   "chat.tokens": "토큰 {n}개",
   "chat.toolCalls": {"other": "도구 호출 {n}회"},

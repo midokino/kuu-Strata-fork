@@ -23,6 +23,7 @@
   "chat.projectionOff": "proyección desactivada",
   "chat.projectionOn": "proyección activada",
   "chat.stopped": "Detenida",
+  "chat.loopStopped": "detenida: la respuesta se repetía",
   "chat.stoppedLower": "detenida",
   "chat.tokens": "{n} tokens",
   "chat.toolCalls": {"one": "{n} llamada a herramienta", "other": "{n} llamadas a herramientas"},

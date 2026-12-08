@@ -23,6 +23,7 @@
   "chat.projectionOff": "проекция выключена",
   "chat.projectionOn": "проекция включена",
   "chat.stopped": "Остановлено",
+  "chat.loopStopped": "остановлено: ответ повторялся",
   "chat.stoppedLower": "остановлено",
   "chat.tokens": "{n} токенов",
   "chat.toolCalls": {"one": "{n} вызов инструмента", "few": "{n} вызова инструмента", "many": "{n} вызовов инструмента", "other": "{n} вызова инструмента"},
