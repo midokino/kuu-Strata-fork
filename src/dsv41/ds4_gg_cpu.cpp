@@ -15,6 +15,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#if defined(STRATA_DSV41_MAYA_IQ1V)
+#include "maya/kernels/cpu/iq1v_rows.hpp"
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -233,8 +236,44 @@ static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const
         for (int t = 0; t < nt; ++t) tc->vec_dot(n, &out[t][r], 0, w + (size_t) r * rb, 0, act[t], 0, 1);
 }
 
+#if defined(STRATA_DSV41_MAYA_IQ1V)
+// (local) STRATA_DS4_MAYA_IQ2XXS=1: IQ2_XXS gate/up and down calls of at most STRATA_DS4_MAYA_IQ2XXS_NT (6) tokens run Project
+// Maya v1.2.16's AVX-512 VNNI/VBMI/BITALG rows (maya_iq1v_rows.cpp): ggml-cpu's vec_dot bit for bit, as ours (ds4_gg_bench
+// --expert mode 3 against mode 0); x1.17-1.49 our rows' GB/s on a 9700X.  Needs AVX-512 F/BW/VL/DQ/VBMI/BITALG/VNNI.
+static int maya_nt() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_DS4_MAYA_IQ2XXS");
+        if (e == nullptr || std::atoi(e) == 0 || !maya::kernels::cpu::iq1v::z512_ok() || !strata::kernels::cpu::cpu_avx512_ok())
+            return 0;
+#if defined(_MSC_VER)
+        int r[4];
+        __cpuidex(r, 7, 0);
+        const bool bitalg = (r[2] >> 12) & 1;
+#elif defined(__x86_64__)
+        unsigned a, b, c, d;
+        __cpuid_count(7, 0, a, b, c, d);
+        const bool bitalg = (c >> 12) & 1;
+#else
+        const bool bitalg = false;
+#endif
+        if (!bitalg) return 0;
+        const char* n = std::getenv("STRATA_DS4_MAYA_IQ2XXS_NT");
+        const int nt = n ? std::atoi(n) : 6;
+        std::fprintf(stderr, "ds4: CPU lane IQ2_XXS rows: Project Maya's AVX-512 VNNI (calls of up to %d tokens)\n", nt);
+        return nt;
+    }();
+    return v;
+}
+#endif
+
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff, int r0,
                     int r1, float limit) {
+#if defined(STRATA_DSV41_MAYA_IQ1V)
+    if (f.tg == 16 && nt <= maya_nt() && std::getenv("STRATA_DS4_NEURON_SKIP") == nullptr) {
+        maya::kernels::cpu::iq1v::iq2xxs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
+        return;
+    }
+#endif
     constexpr int kMaxTok = 64;   // (the prompt path: a chunk's tokens an expert)
     static thread_local std::vector<float> tmp[kMaxTok];
     float* uo[kMaxTok];
@@ -299,6 +338,12 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 }
 
 void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+#if defined(STRATA_DSV41_MAYA_IQ1V)
+    if (f.td == 16 && nt <= maya_nt()) {
+        maya::kernels::cpu::iq1v::iq2xxs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     dots(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
 }
 

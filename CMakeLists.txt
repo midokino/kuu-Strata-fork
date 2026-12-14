@@ -1012,10 +1012,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(STRATA_NATIVE_EXPERTS)   # Strata's CPU trellis kernels (tq_cpu.hpp) for the trellis experts on the CPU lane
       target_link_libraries(strata-dsv41 PRIVATE strata_kernels_cpu)
       target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_TQ_CPU=1)
+      # (local) Project Maya v1.2.16's AVX-512 VNNI IQ2_XXS rows for the CPU lane (STRATA_DS4_MAYA_IQ2XXS=1, ds4_gg_cpu.cpp)
+      target_sources(strata-dsv41 PRIVATE src/dsv41/maya_iq1v_rows.cpp)
+      target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_MAYA_IQ1V=1)
+    endif()
+    if(MSVC)   # (local) Maya's VNNI rows: their own TU under /arch:AVX512 /fp:strict, as Maya builds them
+      set_source_files_properties(src/dsv41/maya_iq1v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:strict")
     endif()
     if(STRATA_NATIVE_EXPERTS)
       # the CPU lane's ggml-type rows: ggml-cpu's dots against Strata's AVX2 i-quant rows (bits and GB/s); no GPU, no model
-      add_executable(ds4_gg_bench tests/dsv41/gg_dot_bench.cpp src/dsv41/ds4_gg_cpu.cpp)
+      add_executable(ds4_gg_bench tests/dsv41/gg_dot_bench.cpp src/dsv41/ds4_gg_cpu.cpp src/dsv41/maya_iq1v_rows.cpp)
+      target_compile_definitions(ds4_gg_bench PRIVATE STRATA_DSV41_MAYA_IQ1V=1)
       target_include_directories(ds4_gg_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
                                  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(ds4_gg_bench PRIVATE strata_kernels_cpu Threads::Threads)
