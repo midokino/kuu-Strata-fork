@@ -243,7 +243,7 @@ LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads
 # (local, 11/30) the answer loop stop ("answer_loop_stop": true in the config)
 ANSWER_LOOP_EVERY = 256         # output tokens between two looks at the answer
 ANSWER_LOOP_TAIL = 600          # the answer's last characters looked at (from TAIL + 200 characters on)
-ANSWER_LOOP_SHARE = 0.6         # the share of their 20-char chunks seen earlier in the answer that reads as a loop
+ANSWER_LOOP_SHARE = 0.4         # the share of their 20-char chunks seen earlier in the answer that reads as a loop (12/16: was 0.6)
 
 
 _ANSWER_CODE = re.compile(r"```.*?(?:```|$)", re.S)   # (local, 11/30) code blocks: repeating code is often meant
@@ -272,7 +272,8 @@ def answer_loop_share(text):
     if len(text) < ANSWER_LOOP_TAIL + 200:
         return 0.0
     head, tail = text[:-ANSWER_LOOP_TAIL], text[-ANSWER_LOOP_TAIL:]
-    seen = {head[i:i + 20] for i in range(0, max(0, len(head) - 20), 5)}
+    # (12/16) every position: with a step of 5 a loop was seen only when its period happened to line up (1 in 5)
+    seen = {head[i:i + 20] for i in range(0, max(0, len(head) - 19))}
     chunks = [tail[i:i + 20] for i in range(0, len(tail) - 20, 10)]
     hit = 0
     for c in chunks:
