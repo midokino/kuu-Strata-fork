@@ -137,6 +137,8 @@ runs; "KL" is against the same model with 6 experts and nothing skipped, unless 
 | `STRATA_DS4_EG_RING=8` (after reading Xolotl's Engram prefetch) | the prompt path's Engram rows read ahead by a helper thread | 30K read +6 %, identical output |
 | `--prefill-chunk 8192` + `STRATA_DS4_LEND_ALL=1`, `STRATA_DS4_LEND_ROOM=1.2` (11/24) | prompts in 8K chunks instead of 4K, so each layer's experts cross PCIe half as often. Upstream lends a chunk's buffers the tail of the VRAM expert slots only for MXFP4 packs; `LEND_ALL` does it for the i-quant packs too (without it, 8K chunks cost 160 of 288 VRAM experts and decode drops 15–20 %) | 30K read 50.5 → 42.1 s (+20 %), 4.6K +11 %; decode, short replies and "wide" unchanged |
 | `STRATA_IQ_XXS_PERM=1` (11/23) — **CPU: AVX-512 with VBMI and VPOPCNTDQ** (Ryzen 7000 / 9000, Intel Ice Lake and later server or workstation parts; other CPUs keep the existing rows automatically) | the CPU lane's IQ2_XXS blocks (60 % of the expert bytes) decoded with permute instructions (`vpermb`, `vpermt2w`, `vpmultishiftqb`) instead of 32 table loads a block | −5.5 % time a token, identical output; the 1-token kernel 46 → 53 GB/s on 8 threads |
+| `STRATA_DS4_IQ2Z=1` (12/16) — **CPU: AVX-512 with VBMI, BITALG, VNNI and GFNI** (written for and measured on Zen 5; other CPUs keep the existing rows automatically) | the CPU lane's IQ2_XXS, IQ2_XS and IQ2_S rows for calls of up to 8 tokens (`src/dsv41/iq2z_rows.cpp`): a block's 32 grid entries looked up together in registers, the signs of 64 values as one mask, after the manner of Project Maya's IQ2_XXS rows | bit-identical to ggml's `vec_dot`. 1-token kernel on 8 threads: IQ2_XXS 47 → 57 GB/s, IQ2_XS 33 → 57, IQ2_S 34 → 49. Generation 31.1 → 33.8 tok/s (+8–9 %, two runs each) on our current settings, where Maya's IQ2_XXS rows were already on. With `DEFER_BUDGET=1` the faster lane also defers a little more (KL against BF16 +3 %) |
+| `STRATA_DS4_MAYA_IQ2XXS=1` (12/14) — **CPU: AVX-512 with VBMI, BITALG and VNNI** | the IQ2_XXS rows of Project Maya v1.2.16 (MIT) for calls of up to 6 tokens; `IQ2Z` goes first where both are on | bit-identical; 1-token kernel 47 → 52 GB/s. For a CPU without GFNI |
 | the IQ2_XXS DSpark drafter (`tools/dsv41/drafter_pack.py`, [below](#the-dspark-drafter-in-iq2_xxs)) | the drafter requantized from 8 GB Q8_0 | 1–2 GB of RAM back, acceptance unchanged (86–88 %) |
 | `STRATA_DS4_SKIP_LAYER_MUL="0-14:0.875,15-19:0.9,35-39:0.9,20-34:1.2"` (12/1; `_RAM` / `_DISK` / `_DEFER` variants scale one rule only) | per-layer multipliers on the skip and deferral thresholds: skip less in the first 20 layers and the last 5, more in layers 20–34. Chosen by a designed experiment (a definitive screening design over layer bands, then a central composite design around the best point, then checked again with drafts on) | the same speed; KL −18 % on Japanese and −17 % on English text, +3 % on agent turns |
 | `STRATA_DS4_SKIP_SHARED=1` (12/6) | inside a verify window, a row's skip of an expert is taken back when another row of the window computes that expert anyway (its weights are already read, so it costs compute only) | KL −15 % on Japanese, −6 % overall; long Japanese answers that loop 4 / 60 → 1 / 60; speed unchanged (short replies −0.9 %, inside the noise). With it, raising the disk threshold to 0.27–0.28 for speed came out worse than without it, so the gain is kept as quality |
@@ -157,7 +159,7 @@ upstream.
 |---|---|---|
 | `STRATA_DS4_SHARED_LEAST=128`, `STRATA_DS4_PREFIX_MIN=128`, `STRATA_DS4_PREFIX_KEEP=3` (in `env`) | keep a short shared system prompt's start in the prefix cache | agent tool-approval turns 12 s → 6 s |
 | `"answer_opener_noskip": 1` (11/30) | sends `opener=1` with every request ([above](#general-speedups-any-platform)) | see above |
-| `"answer_loop_stop": true` (11/30) | every 256 output tokens, look at the answer's last 600 characters; if 60 % or more of their 20-character pieces appeared earlier in the answer (code blocks left out), end the reply as `length`. The web app says why under the reply and shows a "Loop" badge in the Monitor. It also stops repetition the user asked for ("write it 100 times") | ends a looping answer instead of filling the token limit |
+| `"answer_loop_stop": true` (11/30) | every 256 output tokens, look at the answer's last 600 characters; if 40 % or more of their 20-character pieces appeared earlier in the answer (code blocks left out), end the reply as `length`. Until 12/16 it was 60 %, and the earlier text was compared at every fifth character only, so a loop was seen only when its period happened to line up: on our 4,796 saved answers the fix finds 124 of 169 loops instead of 69, with no false alarm on the 3,946 clean ones. The web app says why under the reply and shows a "Loop" badge in the Monitor. It also stops repetition the user asked for ("write it 100 times") | ends a looping answer instead of filling the token limit |
 | `"answer_loop_rescue": 2` (12/7; needs `answer_loop_stop`) | instead of ending, rewind the answer to just before the first copy of the repeated stretch (the first 40-character run in the last 1,800 characters that was written before) and let the model write on, up to N times; then end as above. Text already streamed is not taken back: a one-line note is streamed before the rewrite (the note is in Japanese in this version) | 30 loop-prone Japanese prompts: 6 rewinds, 5 of them then finished without a loop |
 | `"strata_answer_prefix": "..."` (12/7, a request field) | the answer starts with this text (thinking off), for continuing a cut-off answer | — |
 
@@ -214,7 +216,7 @@ overlaps it reads the experts from a busy SSD (on the reference PC: Mondays arou
 | `STRATA_DS4_STAT_LOG`, `STRATA_DS4_SKIP_TRACE`, `STRATA_DS4_PROF_MTP` (diagnostics) | per-request skip, store and wait counts in the engine log; per-layer skip records; the CPU lane's time split between the trunk and the drafter | the drafter uses 1–2 % of the CPU lane's time; the lane is idle 18–40 % of a token |
 
 Where the time goes now: decode is two thirds the CPU lane's expert compute, at about 43–48 GB/s of the 9700X's ~60 GB/s
-read limit; waiting for the SSD is 2–6 ms of a token (6–15 %). A 30K prompt is about 26 s of experts crossing PCIe
+read limit before `IQ2Z` (12/16), which brings the 1-token kernel itself to 49–57 GB/s; waiting for the SSD is 2–6 ms of a token (6–15 %). A 30K prompt is about 26 s of experts crossing PCIe
 (every chunk sends each layer's ~3 GB again) and about 10 s of the last 128 rows' experts read from the SSD at its limit,
 and it slows down sharply when free RAM runs short. The next step is fewer bytes (a smaller quant), not faster kernels.
 
@@ -232,11 +234,13 @@ tight. DSpark acceptance is 86–88 %.
 ## Where the changes are
 
 The rest of the tree is upstream Strata v0.2.12 as released (`146df3c4`), apart from the READMEs and upstream's GitHub
-automation (workflows, issue templates, funding links), which were removed, and four upstream tests adjusted to match. The changes are in 28 files:
+automation (workflows, issue templates, funding links), which were removed, and four upstream tests adjusted to match. The changes are in 33 files:
 
 - `src/dsv41/`: `ds4_model.cu` (most of it), `ds4_kernels.cu` / `.cuh`, `ds4_launch.h` (the graph tape), `ds4_iq.cu` / `.cuh`
   (the multi-row GEMV), `ds4_store.hpp`, `ds4_os.hpp`, `ds4_gg_cpu.cpp`, `ds4_gguf.cu`, `ds4_pool.hpp`, `ds4_model.hpp`,
   `ds4_main.cpp` (the `opener` request key and the STAT line)
+- `src/dsv41/iq2z_rows.cpp` / `.hpp` (the AVX-512 rows of IQ2_XXS, IQ2_XS and IQ2_S), `src/dsv41/maya_iq1v_rows.cpp` and
+  `src/dsv41/maya/` (Project Maya's rows, MIT), `CMakeLists.txt`
 - `src/kernels/cpu/iq_avx512.cpp` (the IQ2_XXS permute decode)
 - `serve/server.py` (the shared system-prompt cache settings, the opener, the answer loop stop and rescue, the answer
   prefix), `serve/web/app.js` and `serve/web/locales/*.json` (the loop stop's note and badge),
@@ -311,12 +315,13 @@ JSON (the card at the top is kuu fast).
   "STRATA_DS4_LEND_ALL": "1",
   "STRATA_DS4_LEND_ROOM": "1.2",
   "DS4_FAST_ATTN": "1",
-  "STRATA_DS4_ROWS_KCOPY": "1"
+  "STRATA_DS4_ROWS_KCOPY": "1",
+  "STRATA_DS4_IQ2Z": "1"
 }
 ```
 
 On a non-NVIDIA build leave out `GRAPH`, `SEQ_ALIGN`, `MV_R`, `DS4_FAST_ATTN` and `ROWS_KCOPY`; on a CPU without
-AVX-512 VBMI `IQ_XXS_PERM` turns itself off. The speed settings (`DROP_SHARDS` down to `ROWS_KCOPY`) keep the output
+AVX-512 VBMI `IQ_XXS_PERM` and `IQ2Z` turn themselves off. The speed settings (`DROP_SHARDS` down to `IQ2Z`) keep the output
 the same or within run-to-run noise and go into kuu precise as well. The reference PC also sets `STRATA_DS4_SHARED_LEAST`,
 `STRATA_DS4_PREFIX_MIN` (128) and `STRATA_DS4_PREFIX_KEEP` (3) for an agent's shared system prompt, and its launcher
 sets `DS4_STORE_GB` (the RAM store's size) to the free RAM less 14 GB, at most 36.
