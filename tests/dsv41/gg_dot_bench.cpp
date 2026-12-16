@@ -11,6 +11,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "maya/kernels/cpu/iq1v_rows.hpp"   // (local) mode 3: Project Maya v1.2.16's VNNI IQ2_XXS rows
+#include "iq2z_rows.hpp"   // (local) mode 4: our VNNI IQ2_XXS, XS and S rows
 #include "ggml.h"
 
 #include <immintrin.h>
@@ -85,7 +86,8 @@ static int run_expert(int tg, int td, int threads, long mb, int nt, int reps) {
     };
     auto pass = [&](int mode) {
         const bool maya = mode == 3;   // (local) Maya's iq1v::iq2xxs_gate_up / iq2xxs_down for both matrices
-        if (!maya) gg_cpu_set_iq256(mode);
+        const bool zg = mode == 4 && strata::ds4::iq2z::takes(tg), zd = mode == 4 && strata::ds4::iq2z::takes(td);   // (local) iq2z_rows.cpp for the IQ2 matrices, auto for the rest
+        if (!maya) gg_cpu_set_iq256(mode == 4 ? 2 : mode);
         double best = 1e30;
         for (int r = 0; r < reps + 1; ++r) {
             const auto t0 = clk::now();
@@ -98,6 +100,8 @@ static int run_expert(int tg, int td, int threads, long mb, int nt, int reps) {
                 if (maya)
                     maya::kernels::cpu::iq1v::iq2xxs_gate_up(&gw[(size_t) e * gbytes], &uw[(size_t) e * gbytes], f.gu_row, E, ap, nt,
                                                              hp, r0, r1, 10.0f);
+                else if (zg)
+                    strata::ds4::iq2z::gate_up(tg, &gw[(size_t) e * gbytes], &uw[(size_t) e * gbytes], f.gu_row, E, ap, nt, hp, r0, r1, 10.0f);
                 else
                     gg_cpu_gate_up(f, &gw[(size_t) e * gbytes], &uw[(size_t) e * gbytes], ap, nt, hp, r0, r1, 10.0f);
             });
@@ -109,6 +113,8 @@ static int run_expert(int tg, int td, int threads, long mb, int nt, int reps) {
                 for (int t = 0; t < nt; ++t) { hp[t] = &hq[((size_t) e * nt + t) * f.h_bytes]; yp[t] = &y[((size_t) e * nt + t) * E]; }
                 if (maya)
                     maya::kernels::cpu::iq1v::iq2xxs_down(&dw[(size_t) e * dbytes], f.d_row, FF, hp, nt, yp, r0, r1);
+                else if (zd)
+                    strata::ds4::iq2z::rows(td, &dw[(size_t) e * dbytes], f.d_row, FF, hp, nt, yp, r0, r1);
                 else
                     gg_cpu_down(f, &dw[(size_t) e * dbytes], hp, nt, yp, r0, r1);
             });
@@ -121,13 +127,23 @@ static int run_expert(int tg, int td, int threads, long mb, int nt, int reps) {
     double t0s = 0;
     int rc = 0;
     const bool maya_ok = tg == 16 && td == 16 && maya::kernels::cpu::iq1v::z512_ok() && std::getenv("GG_NO_MAYA") == nullptr;
-    for (int mode : {0, 2, 1, 3}) {
+    for (int mode : {0, 2, 1, 3, 4}) {
         if (mode == 3 && !maya_ok) continue;
+        if (mode == 4 && !strata::ds4::iq2z::takes(tg) && !strata::ds4::iq2z::takes(td)) continue;
+        // (local) nothing of the mode before may pass for this one's output
+        std::fill(h.begin(), h.end(), NAN);
+        std::fill(y.begin(), y.end(), NAN);
+        std::fill(hq.begin(), hq.end(), (uint8_t) 0);
         const double t = pass(mode);
         if (mode == 0) { y0 = y; t0s = t; }
+        if (mode == 0) {
+            size_t bad = 0;
+            for (float v : y) bad += !std::isfinite(v);
+            if (bad) std::printf("(%zu of %zu reference outputs are not finite)\n", bad, y.size());
+        }
         const bool same = std::memcmp(y0.data(), y.data(), y.size() * 4) == 0;
         std::printf("expert gate/up %d down %d nt %d threads %d: %d experts, %.2f GB | mode %s %.3f s = %.1f GB/s (x%.2f) %s\n", tg, td, nt,
-                    threads, ne, gb, mode == 0 ? "ggml " : mode == 2 ? "auto " : mode == 3 ? "maya " : "own  ", t, gb / t, t0s / t, same ? "bit-identical" : "DIFFERENT");
+                    threads, ne, gb, mode == 0 ? "ggml " : mode == 2 ? "auto " : mode == 3 ? "maya " : mode == 4 ? "iq2z " : "own  ", t, gb / t, t0s / t, same ? "bit-identical" : "DIFFERENT");
         if (!same) rc = 1;
     }
     return rc;

@@ -18,6 +18,9 @@
 #if defined(STRATA_DSV41_MAYA_IQ1V)
 #include "maya/kernels/cpu/iq1v_rows.hpp"
 #endif
+#if defined(STRATA_DSV41_IQ2Z)
+#include "iq2z_rows.hpp"
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -236,6 +239,36 @@ static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const
         for (int t = 0; t < nt; ++t) tc->vec_dot(n, &out[t][r], 0, w + (size_t) r * rb, 0, act[t], 0, 1);
 }
 
+#if defined(STRATA_DSV41_IQ2Z)
+// (local) STRATA_DS4_IQ2Z=1: IQ2_XXS / IQ2_XS / IQ2_S calls of at most STRATA_DS4_IQ2Z_NT (8) tokens run iq2z_rows.cpp, ahead of
+// Maya's rows: ggml-cpu's vec_dot bit for bit (ds4_gg_bench --expert mode 4).  9700X, 8 threads, one token: XXS 52 (Maya's) ->
+// 57, XS 33 -> 57, S 34 -> 49 GB/s.  Needs AVX-512 F/BW/VL/DQ/VBMI/BITALG/VNNI and GFNI.
+static int iq2z_nt() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_DS4_IQ2Z");
+        if (e == nullptr || std::atoi(e) == 0 || !strata::kernels::cpu::cpu_avx512_ok()) return 0;
+#if defined(_MSC_VER)
+        int r[4];
+        __cpuidex(r, 7, 0);
+        const unsigned b = (unsigned) r[1], c = (unsigned) r[2];
+#elif defined(__x86_64__)
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        __cpuid_count(7, 0, a, b, c, d);
+#else
+        const unsigned b = 0, c = 0;
+#endif
+        const unsigned nb = 1u << 16 | 1u << 17 | 1u << 30 | 1u << 31;   // F, DQ, BW, VL
+        const unsigned nc = 1u << 1 | 1u << 8 | 1u << 11 | 1u << 12;     // VBMI, GFNI, VNNI, BITALG
+        if ((b & nb) != nb || (c & nc) != nc) return 0;
+        const char* n = std::getenv("STRATA_DS4_IQ2Z_NT");
+        const int nt = n ? std::atoi(n) : 8;
+        std::fprintf(stderr, "ds4: CPU lane IQ2_XXS / IQ2_XS / IQ2_S rows: iq2z, AVX-512 (calls of up to %d tokens)\n", nt);
+        return nt;
+    }();
+    return v;
+}
+#endif
+
 #if defined(STRATA_DSV41_MAYA_IQ1V)
 // (local) STRATA_DS4_MAYA_IQ2XXS=1: IQ2_XXS gate/up and down calls of at most STRATA_DS4_MAYA_IQ2XXS_NT (6) tokens run Project
 // Maya v1.2.16's AVX-512 VNNI/VBMI/BITALG rows (maya_iq1v_rows.cpp): ggml-cpu's vec_dot bit for bit, as ours (ds4_gg_bench
@@ -268,6 +301,12 @@ static int maya_nt() {
 
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff, int r0,
                     int r1, float limit) {
+#if defined(STRATA_DSV41_IQ2Z)
+    if (nt <= iq2z_nt() && strata::ds4::iq2z::takes(f.tg) && std::getenv("STRATA_DS4_NEURON_SKIP") == nullptr) {
+        strata::ds4::iq2z::gate_up(f.tg, gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
+        return;
+    }
+#endif
 #if defined(STRATA_DSV41_MAYA_IQ1V)
     if (f.tg == 16 && nt <= maya_nt() && std::getenv("STRATA_DS4_NEURON_SKIP") == nullptr) {
         maya::kernels::cpu::iq1v::iq2xxs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
@@ -338,6 +377,12 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 }
 
 void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+#if defined(STRATA_DSV41_IQ2Z)
+    if (nt <= iq2z_nt() && strata::ds4::iq2z::takes(f.td)) {
+        strata::ds4::iq2z::rows(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
 #if defined(STRATA_DSV41_MAYA_IQ1V)
     if (f.td == 16 && nt <= maya_nt()) {
         maya::kernels::cpu::iq1v::iq2xxs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);

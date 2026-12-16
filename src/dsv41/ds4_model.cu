@@ -10360,8 +10360,8 @@ struct Model::Impl {
                         for (int i = 0; i < l.k_exp; ++i) wsum[t] += r.w[t][i];
                     }
                     std::vector<Ent> hv, lg;
-                    static const bool db_on = std::getenv("STRATA_DS4_DEFER_BUDGET") != nullptr &&
-                                              std::atoi(std::getenv("STRATA_DS4_DEFER_BUDGET")) != 0;
+                    static const int db_mode = std::getenv("STRATA_DS4_DEFER_BUDGET") ? std::atoi(std::getenv("STRATA_DS4_DEFER_BUDGET")) : 0;
+                    static const bool db_on = db_mode != 0;   // (2: an expert the RAM holds is not counted at the SSD's cost; 1 counts every file expert so)
                     static const float db_ssdx = env_f("STRATA_DS4_DEFER_SSDX", 4.0f);
                     std::vector<std::pair<float, int>> elig;   // (DEFER_BUDGET: (heaviest share, entry) of the light ones)
                     for (int q0 = 0; q0 < (int) ents.size(); ++q0) {
@@ -10385,7 +10385,7 @@ struct Model::Impl {
                         double cost = 0.0;
                         for (const auto& pe : elig) {
                             const Ent& en = ents[(size_t) pe.second];
-                            const double u = (file_read(l, en.e) ? db_ssdx : 1.0) * std::max(1, en.n);
+                            const double u = ((db_mode >= 2 ? file_read(l, en.e) && !in_ram(l, en.e) : file_read(l, en.e)) ? db_ssdx : 1.0) * std::max(1, en.n);
                             if (cost + u * db_unit <= db_us) {
                                 cost += u * db_unit;
                                 lg_units += u;
