@@ -1,5 +1,5 @@
 // Project Maya v1.2.16 src/kernels/cpu/iq1v_rows.cpp (MIT, Copyright (c) 2026 Peasant Smith and the Project Maya contributors),
-// copied unchanged for ds4_gg_bench --expert mode 3 only (a speed comparison; the engine does not link it).
+// copied unchanged: the IQ2_XXS rows of the DeepSeek CPU lane under STRATA_DS4_MAYA_IQ2XXS, and ds4_gg_bench --expert mode 3.
 // src/kernels/cpu/iq1v_rows.cpp - AVX-512 VNNI fused gate/up and down rows for IQ1_S, IQ1_M, and IQ2_XXS.
 // Every kernel matches ggml-cpu's vec_dot bit for bit (verified by ds4_iq1_rows_test, ds4_iq512_rows_test,
 // ds4_iq_avx1_rows_test, and own_check).  Compiled as a dedicated TU under /arch:AVX512;/fp:strict on MSVC (like
